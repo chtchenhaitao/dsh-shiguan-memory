@@ -228,7 +228,12 @@ int upsert_ltm(const std::string& root, const std::string& db_path,
                   << " (sim=" << best << ")\n";
         event_log(db_path, id, "superseded", "merged into " + e.meta.id
                   + " sim=" + std::to_string(best) + " newlen=" + std::to_string(text.size()));
-        rebuild_from_disk(root, db_path, tok, emb);
+        // 增量索引（O(1)），不再全量重建
+        IndexRow nr;
+        nr.meta = e.meta;
+        nr.path = ltm_dir(root, e.meta) + "/" + e.meta.id + ".md";
+        nr.vec = emb.embed(tok.encode(e.text));
+        index_put(db_path, nr);
         return 2;
     }
     Meta m;
@@ -246,7 +251,12 @@ int upsert_ltm(const std::string& root, const std::string& db_path,
     event_log(db_path, m.id, "created",
               m.domain + "/" + m.type + " imp=" + std::to_string(m.importance)
               + " len=" + std::to_string(text.size()));
-    rebuild_from_disk(root, db_path, tok, emb);
+    // 增量索引（O(1)），不再全量重建
+    IndexRow nr;
+    nr.meta = m;
+    nr.path = ltm_dir(root, m) + "/" + m.id + ".md";
+    nr.vec = v;
+    index_put(db_path, nr);
     return 1;
 }
 
