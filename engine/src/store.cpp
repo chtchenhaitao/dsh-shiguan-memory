@@ -96,6 +96,15 @@ static bool parse_meta(std::istream& in, Meta& m, std::string& text) {
     std::stringstream body;
     while (std::getline(in, line)) body << line << "\n";
     text = body.str();
+    // 归一化：去正文首尾空白（历史迁移产生的 \n\n\n/空格前缀会让面板文本框"看起来是空的"）
+    {
+        size_t b = text.find_first_not_of(" \t\r\n");
+        if (b == std::string::npos) text.clear();
+        else {
+            size_t e = text.find_last_not_of(" \t\r\n");
+            text = text.substr(b, e - b + 1);
+        }
+    }
     return !m.id.empty();
 }
 
