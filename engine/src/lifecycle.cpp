@@ -219,7 +219,7 @@ int upsert_ltm(const std::string& root, const std::string& db_path,
         e.text = text;                 // 新文胜旧文（supersede）
         e.meta.last_read = now;
         e.meta.reads++;
-        write_memory(root, e.meta, e.text);
+        if (!write_memory(root, e.meta, e.text)) return 0; // 校验失败（非法 id/域）
         // 旧文进入历史区
         std::ofstream f(fs::u8path(ltm_dir(root, e.meta) + "/" + e.meta.id + ".md"),
                         std::ios::app | std::ios::binary);
@@ -247,7 +247,7 @@ int upsert_ltm(const std::string& root, const std::string& db_path,
     m.last_read = now;
     m.reads = 0;
     m.level = 0;
-    write_memory(root, m, text);
+    if (!write_memory(root, m, text)) return 0; // 校验失败（非法 id/域，防路径注入）
     event_log(db_path, m.id, "created",
               m.domain + "/" + m.type + " imp=" + std::to_string(m.importance)
               + " len=" + std::to_string(text.size()));
