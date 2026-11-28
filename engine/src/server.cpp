@@ -167,7 +167,17 @@ int serve(const std::string& root, const std::string& db_path,
                 int k = req.value("k", 5);
                 double ar = req.value("ar", 0.05), ai = req.value("ai", 0.2);
                 double arel = req.value("arel", 1.0), tau = req.value("tau", 168.0);
-                auto qv = S.emb.embed(S.tok.encode(q));
+                // 查询向量缓存（同一文本重复检索跳过 ONNX 推理）
+                static thread_local std::vector<std::pair<std::string, std::vector<float>>> qcache;
+                std::vector<float> qv;
+                bool hit = false;
+                for (auto& kv : qcache)
+                    if (kv.first == q) { qv = kv.second; hit = true; break; }
+                if (!hit) {
+                    qv = S.emb.embed(S.tok.encode(q));
+                    if (qcache.size() >= 32) qcache.clear();
+                    qcache.push_back({q, qv});
+                }
                 // 域过滤
                 std::vector<int> sub;
                 for (size_t i = 0; i < S.idx.size(); i++)
@@ -182,8 +192,16 @@ int serve(const std::string& root, const std::string& db_path,
                              + arel * cosine(qv, S.idx[i].vec);
                     scored.push_back({i, s});
                 }
-                std::sort(scored.begin(), scored.end(),
-                          [](auto& x, auto& y) { return x.second > y.second; });
+                // 候选只需前 2k：partial_sort O(n log k) 代替全排序 O(n log n)
+                size_t cand_n = (size_t)std::min(2 * k, (int)scored.size());
+                if (cand_n < scored.size()) {
+                    std::partial_sort(scored.begin(), scored.begin() + cand_n, scored.end(),
+                                      [](auto& x, auto& y) { return x.second > y.second; });
+                    scored.resize(cand_n);
+                } else {
+                    std::sort(scored.begin(), scored.end(),
+                              [](auto& x, auto& y) { return x.second > y.second; });
+                }
                 // RRF 融合：语义余弦 + BM25 表面匹配（候选 = 2k，供 MMR 重排）
                 std::vector<int> fused_top;
                 {
@@ -244,13 +262,23 @@ int serve(const std::string& root, const std::string& db_path,
         } else if (op == "write") {
             if (!S.ensure_loaded()) { resp["error"] = "load failed"; }
             else {
-                upsert_ltm(root, db_path,
-                           req.value("id", ""), req.value("domain", "global"),
-                           req.value("type", "fact"), req.value("importance", 0.5f),
-                           req.value("ttl", 0LL), req.value("text", ""),
-                           S.tok, S.emb);
-                S.mark_dirty();
-                resp["ok"] = true;
+                std::string wtext = req.value("text", "");
+                size_t p0 = wtext.find_first_not_of(" \t\r\n");
+                float wimp = (float)req.value("importance", 0.5);
+                if (p0 == std::string::npos) resp["error"] = "empty text";   // 拒绝空正文
+                else if (wtext.size() > 20000) resp["error"] = "text too long"; // 保护：单条上限 20KB
+                else {
+                    if (wimp < 0) wimp = 0;                                   // 钳制重要性到 [0,1]
+                    if (wimp > 1) wimp = 1;
+                    int r = upsert_ltm(root, db_path,
+                                       req.value("id", ""), req.value("domain", "global"),
+                                       req.value("type", "fact"), wimp,
+                                       req.value("ttl", 0LL), wtext,
+                                       S.tok, S.emb);
+                    S.mark_dirty();
+                    resp["result"] = r; // 1=新建 2=合并 3=同id跳过
+                    resp["ok"] = true;
+                }
             }
         } else if (op == "stm") {
             std::string text = req.value("text", "");
@@ -303,10 +331,17 @@ int serve(const std::string& root, const std::string& db_path,
         } else if (op == "pendexpire") {
             resp["expired"] = pend_expire(root, req.value("days", 14));
         } else if (op == "pendadd") {
-            bool ok = pend_add(root, req.value("id", ""), req.value("domain", "global"),
-                               req.value("type", "fact"), req.value("importance", 0.5f),
-                               req.value("text", ""));
-            resp["ok"] = ok;
+            std::string ptext = req.value("text", "");
+            size_t p0 = ptext.find_first_not_of(" \t\r\n");
+            float pimp = (float)req.value("importance", 0.5);
+            if (p0 == std::string::npos) resp["error"] = "empty text";
+            else {
+                if (pimp < 0) pimp = 0;
+                if (pimp > 1) pimp = 1;
+                bool ok = pend_add(root, req.value("id", ""), req.value("domain", "global"),
+                                   req.value("type", "fact"), pimp, ptext);
+                resp["ok"] = ok;
+            }
         } else if (op == "pendconfirm") {
             if (!S.ensure_loaded()) { resp["error"] = "load failed"; }
             else {
