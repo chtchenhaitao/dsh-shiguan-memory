@@ -35,6 +35,7 @@ function resolveConfig(raw = {}) {
     injectTools: raw.injectTools !== false,
     snapshotK: raw.snapshotK ?? 6,
     snapshotBudget: raw.snapshotBudget ?? 1200,
+    autoRemember: raw.autoRemember !== false,
     oldPluginHintPath: raw.oldPluginHintPath ?? '',
   }
 }
@@ -176,6 +177,14 @@ export function apply(ctx, rawConfig = {}) {
       snapshot = lines.join('\n')
     } else {
       snapshot = ''
+    }
+
+    // 对话自动进记忆：用户消息 → STM（重要性门控过滤寒暄）→ 满 5 条自动合并为 LTM
+    if (config.autoRemember && userText) {
+      try {
+        await callEngine({ op: 'stm', domain: 'auto', session: 'auto', text: userText, force: true }, 15000)
+        await callEngine({ op: 'consolidate', domain: 'auto', session: 'auto' }, 30000)
+      } catch { /* 静默：写入失败不影响对话 */ }
     }
   }
 
