@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "史官记忆引擎",
+    "description": "C++ 本地概率记忆引擎：按相关性加权注入记忆快照，提供 mem_read / mem_write / mem_confirm / mem_stats 工具。模型写入先进待确认队列，用户与规则类记忆豁免遗忘压缩。数据存放于 D:\\deep_seek_Memory。"
+  }
+}
