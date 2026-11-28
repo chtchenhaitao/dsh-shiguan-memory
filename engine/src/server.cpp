@@ -20,6 +20,7 @@
 #include <ctime>
 #include <algorithm>
 #include <unordered_map>
+#include <map>
 #include <filesystem>
 #include <fstream>
 #include "../third_party/nlohmann/json.hpp"
@@ -211,6 +212,13 @@ int serve(const std::string& root, const std::string& db_path,
                     m["importance"] = r.meta.importance;
                     m["score"] = ga.count(d) ? ga[d] : 0.0;
                     m["cos"] = cosine(qv, r.vec);
+                    // 正文摘要（修复：此前 query 不返回 text，导致注入/展示只有 id）
+                    if ((size_t)d < S.texts.size() && !S.texts[d].empty()) {
+                        std::string t = S.texts[d];
+                        size_t p0 = t.find_first_not_of(" \t\r\n");
+                        if (p0 != std::string::npos) t = t.substr(p0);
+                        m["text"] = safe_snippet(t, 240);
+                    }
                     matches.push_back(m);
                 }
                 resp["matches"] = matches;
@@ -541,6 +549,52 @@ int serve(const std::string& root, const std::string& db_path,
                     resp["pinned"] = id;
                     resp["importance"] = importance;
                 }
+            }
+        } else if (op == "index") {
+            // 渐进式披露：返回「记忆目录」——总计/域/类型统计 + 类别列表（代表标题），
+            // 只给骨架不给正文，模型按需用 query/mem_read 展开细节。
+            if (!S.ensure_loaded()) resp["error"] = "load failed";
+            else {
+                resp["total"] = S.idx.size();
+                std::map<std::string, int> domains, types;
+                for (auto& r : S.idx) { domains[r.meta.domain]++; types[r.meta.type]++; }
+                json jd = json::object();
+                for (auto& kv : domains) jd[kv.first] = kv.second;
+                json jt = json::object();
+                for (auto& kv : types) jt[kv.first] = kv.second;
+                resp["domains"] = jd;
+                resp["types"] = jt;
+                // 类别（簇）骨架：≥2 成员才列，名称取簇内 importance 最高条目的正文摘要
+                std::map<std::string, std::vector<size_t>> cl;
+                for (size_t i = 0; i < S.idx.size(); i++) {
+                    std::string c = S.idx[i].meta.cluster;
+                    if (c.empty()) c = "未分类";
+                    cl[c].push_back(i);
+                }
+                std::vector<json> cats;
+                for (auto& kv : cl) {
+                    if (kv.second.size() < 2) continue;
+                    size_t rep = kv.second[0];
+                    float best = -1;
+                    for (auto i : kv.second)
+                        if (S.idx[i].meta.importance > best) { best = S.idx[i].meta.importance; rep = i; }
+                    json c;
+                    c["key"] = kv.first;
+                    c["n"] = (int)kv.second.size();
+                    std::string repText = rep < S.texts.size() ? S.texts[rep] : "";
+                    size_t p0 = repText.find_first_not_of(" \t\r\n");
+                    if (p0 != std::string::npos) repText = repText.substr(p0);
+                    c["title"] = safe_snippet(repText, 40);
+                    c["domain"] = S.idx[rep].meta.domain;
+                    cats.push_back(c);
+                }
+                std::sort(cats.begin(), cats.end(), [](const json& a, const json& b) {
+                    return a["n"].get<int>() > b["n"].get<int>();
+                });
+                json out = json::array();
+                for (size_t i = 0; i < cats.size() && i < 20; i++) out.push_back(cats[i]);
+                resp["categories"] = out;
+                resp["singletons"] = (int)cl.size() - (int)cats.size();
             }
         } else if (op == "export") {
             // 生态互操作：全量导出（JSON Lines，含元数据与事件轨迹），可备份/迁移/同步
