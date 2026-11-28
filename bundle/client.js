@@ -8,11 +8,13 @@ window.__ModuleLoader__.load({
       created: '🆕', read: '📖', compressed: '🗜️', archived: '🗄️',
       revived: '💡', deleted: '❌', superseded: '🔀', skipped: '⏭️',
       temp_archived: '🗄️', pend_confirmed: '✅', pend_expired: '⏳',
+      corrected: '✏️', pinned: '📌',
     }
     const TYPE_WORD = {
       created: '创建', read: '被读取', compressed: '压缩', archived: '归档',
       revived: '复活', deleted: '删除', superseded: '合并', skipped: '跳过',
       temp_archived: '临时归档', pend_confirmed: '确认入库', pend_expired: '待确认过期',
+      corrected: '手动修正', pinned: '调整重要性',
     }
     const TYPE_META = {
       fact: { label: '事实', color: '#3aa655' },
@@ -52,7 +54,7 @@ window.__ModuleLoader__.load({
       return `${d.getMonth() + 1}月${d.getDate()}日`
     }
     function parseDetail(detail) {
-      const out = { level: '', len: '', sim: '', reads: '', target: '' }
+      const out = { level: '', len: '', sim: '', reads: '', target: '', imp: '' }
       if (!detail) return out
       const lv = detail.match(/^L(\d)/)
       if (lv) out.level = lv[1]
@@ -64,6 +66,8 @@ window.__ModuleLoader__.load({
       if (rd) out.reads = rd[1]
       const tg = detail.match(/merged into (\S+)/)
       if (tg) out.target = tg[1]
+      const ip = detail.match(/importance=([0-9.]+)/)
+      if (ip) out.imp = Math.round(Number(ip[1]) * 100) + '%'
       return out
     }
     function humanize(ev, entry) {
@@ -79,6 +83,8 @@ window.__ModuleLoader__.load({
         case 'superseded': return `合并进 ${d.target}：「${name}」`
         case 'pend_confirmed': return `待确认记忆转正：「${name}」`
         case 'pend_expired': return `待确认记忆过期归档：「${ev.id}」`
+        case 'corrected': return `手动修正了记忆（${d.len || '已更新'}）：「${name}」`
+        case 'pinned': return `调整了重要性（${d.imp || ''}）：「${name}」`
         case 'temp_archived': return `临时记忆到期归档：「${name}」`
         case 'skipped': return `跳过重复写入：「${name}」`
         default: return `${ev.type}：${ev.id}`
@@ -110,14 +116,33 @@ window.__ModuleLoader__.load({
       }
       throw new Error('记忆轨迹 API 不可达（已尝试 ' + API_BASES.join(' / ') + '）' + (lastErr ? ': ' + lastErr.message : ''))
     }
+    async function apiPost(path, body) {
+      const bases = apiBase ? [apiBase, ...API_BASES] : API_BASES
+      let lastErr = null
+      for (const b of bases) {
+        try {
+          const r = await fetch(b + path, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(body),
+          })
+          if (r.ok) { apiBase = b; return await r.json() }
+          if (r.status === 500) { apiBase = b; const j = await r.json(); throw new Error(j.error || 'engine error') }
+        } catch (e) { lastErr = e }
+      }
+      throw new Error('操作失败' + (lastErr ? ': ' + lastErr.message : ''))
+    }
 
     function TrajectoryView() {
       const [data, setData] = React.useState(null)
       const [error, setError] = React.useState('')
       const [q, setQ] = React.useState('')
-      const [view, setView] = React.useState('cats') // cats | feed | lanes
+      const [view, setView] = React.useState('cats') // cats | feed | lanes | all
       const [cat, setCat] = React.useState(null)     // 聚焦类别 key
       const [focus, setFocus] = React.useState(null) // 聚焦记忆 id
+      const [editText, setEditText] = React.useState(null)
+      const [busy, setBusy] = React.useState(false)
+      const [notice, setNotice] = React.useState('')
 
       const load = React.useCallback(() => {
         Promise.all([
@@ -131,6 +156,14 @@ window.__ModuleLoader__.load({
       }, [])
 
       React.useEffect(() => { load() }, [load])
+      React.useEffect(() => {
+        setEditText(null)
+        setNotice('')
+        if (!focus) return
+        apiGet('/api/get?id=' + encodeURIComponent(focus))
+          .then((r) => { if (r && r.entry) setEditText(r.entry.text ?? '') })
+          .catch(() => setEditText(''))
+      }, [focus])
 
       if (error) {
         return h('div', { style: { padding: 16, color: 'var(--dsw-alias-text-tertiary)' } },
@@ -193,26 +226,62 @@ window.__ModuleLoader__.load({
         view === 'cats' ? '看事件流' : '看类别'),
       h('button', { onClick: () => { setView(view === 'lanes' ? 'cats' : 'lanes'); setCat(null) }, style: { padding: '4px 10px' } },
         view === 'lanes' ? '看类别' : '按记忆查看'),
+      h('button', { onClick: () => { setView(view === 'all' ? 'cats' : 'all'); setCat(null) }, style: { padding: '4px 10px' } },
+        view === 'all' ? '看类别' : '记忆清单'),
+      h('button', { onClick: () => window.open((apiBase || API_BASES[0]) + '/api/export?format=md', '_blank'), style: { padding: '4px 10px' } }, '导出MD'),
+      h('button', { onClick: () => window.open((apiBase || API_BASES[0]) + '/api/export?format=jsonl', '_blank'), style: { padding: '4px 10px' } }, '导出JSON'),
       h('button', { onClick: load, style: { padding: '4px 10px' } }, '刷新'))
 
-      // ---- Level 3：单记忆轨迹 ----
+      // ---- Level 3：单记忆轨迹（含修正/删除/置顶——可审计干预） ----
       if (focus) {
         const evs = events.filter((e) => e.id === focus).sort((a, b) => a.ts - b.ts)
         const entry = byId[focus]
+        const doCorrect = async () => {
+          if (editText == null || editText.trim() === '') return
+          setBusy(true); setNotice('')
+          try { await apiPost('/api/correct', { id: focus, text: editText }); setNotice('已保存修正'); load() }
+          catch (e) { setNotice('保存失败: ' + e.message) }
+          setBusy(false)
+        }
+        const doDelete = async () => {
+          if (!window.confirm('确定删除记忆 ' + focus + '？删除后不可恢复（轨迹留痕）')) return
+          setBusy(true); setNotice('')
+          try { await apiPost('/api/delete', { id: focus }); setFocus(null); load() }
+          catch (e) { setNotice('删除失败: ' + e.message); setBusy(false) }
+        }
+        const doPin = async (imp) => {
+          setBusy(true); setNotice('')
+          try { await apiPost('/api/pin', { id: focus, importance: imp }); setNotice('重要性已调整为 ' + Math.round(imp * 100) + '%'); load() }
+          catch (e) { setNotice('调整失败: ' + e.message) }
+          setBusy(false)
+        }
         return h('div', { style: { padding: 16 } },
-          h('div', { style: { marginBottom: 10, display: 'flex', alignItems: 'center', gap: 8 } },
+          h('div', { style: { marginBottom: 10, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
             h('button', { onClick: () => setFocus(null) }, '← 返回'),
             h('b', null, focus),
             entry ? h(TypeBadge, { type: entry.type, domain: entry.domain }) : null,
             h('span', { style: { fontSize: 12, color: 'var(--dsw-alias-text-tertiary)' } },
-              entry ? `读取 ${entry.reads} 次 · 压缩级 L${entry.level}` : '')),
-          entry?.text ? h('div', {
-            style: {
-              background: 'var(--dsw-alias-bg-secondary)', borderRadius: 8, padding: 10,
-              fontSize: 13, marginBottom: 12, wordBreak: 'break-all',
-            },
-          }, entry.text) : null,
-          h('div', { style: { fontSize: 13, fontWeight: 600, marginBottom: 6 } }, '变更轨迹'),
+              entry ? `重要性 ${Math.round((entry.importance || 0) * 100)}% · 读取 ${entry.reads} 次 · L${entry.level}` : '')),
+          h('div', { style: { fontSize: 12, color: 'var(--dsw-alias-text-tertiary)', marginBottom: 4 } }, '正文（可直接修正）'),
+          editText == null
+            ? h('div', { style: { padding: 10, color: 'var(--dsw-alias-text-tertiary)', fontSize: 13 } }, '加载正文…')
+            : h('textarea', {
+              value: editText,
+              onChange: (e) => setEditText(e.target.value),
+              rows: 5,
+              style: {
+                width: '100%', boxSizing: 'border-box', fontSize: 13, padding: 8,
+                background: 'var(--dsw-alias-bg-secondary)', borderRadius: 8,
+                border: '1px solid var(--dsw-alias-divider)', color: 'inherit', fontFamily: 'inherit',
+              },
+            }),
+          h('div', { style: { display: 'flex', gap: 8, margin: '10px 0', flexWrap: 'wrap' } },
+            h('button', { onClick: doCorrect, disabled: busy || editText == null, style: { padding: '4px 12px' } }, '💾 保存修正'),
+            h('button', { onClick: () => doPin(0.95), disabled: busy, style: { padding: '4px 10px' } }, '⭐ 提高重要性'),
+            h('button', { onClick: () => doPin(0.25), disabled: busy, style: { padding: '4px 10px' } }, '降低重要性'),
+            h('button', { onClick: doDelete, disabled: busy, style: { padding: '4px 10px', color: '#c0392b' } }, '🗑 删除记忆')),
+          notice ? h('div', { style: { fontSize: 12, marginBottom: 8, color: 'var(--dsw-alias-text-secondary)' } }, notice) : null,
+          h('div', { style: { fontSize: 13, fontWeight: 600, marginBottom: 6 } }, '变更轨迹（全程可审计）'),
           evs.length === 0 ? h('div', { style: { color: 'var(--dsw-alias-text-tertiary)' } }, '暂无轨迹') :
             h('div', {},
               evs.map((ev) => h('div', {
@@ -283,6 +352,29 @@ window.__ModuleLoader__.load({
                   h(TypeBadge, { type: c.mainType, domain: c.members[0]?.domain }))),
               h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-text-tertiary)', flexShrink: 0 } },
                 c.latest ? relTime(c.latest) : '')))))
+      }
+
+      // ---- 记忆清单：AI 到底记住了什么（可搜索、可点入修正/删除） ----
+      if (view === 'all') {
+        const qq = q.toLowerCase()
+        const list = entries.filter((e) =>
+          !q || (e.text || '').toLowerCase().includes(qq) || e.id.toLowerCase().includes(qq))
+        return h('div', { style: { padding: 16 } },
+          toolbar,
+          h('div', { style: { fontSize: 12, color: 'var(--dsw-alias-text-tertiary)', marginBottom: 8 } },
+            `共 ${list.length} 条记忆（点击进入修正/删除）`),
+          list.slice(0, 150).map((m) => h('div', {
+            key: m.id,
+            onClick: () => setFocus(m.id),
+            style: { padding: '8px 6px', borderBottom: '1px solid var(--dsw-alias-divider)', cursor: 'pointer' },
+          },
+          h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', marginBottom: 4 } },
+            h('span', { style: { fontSize: 12, fontWeight: 600 } }, m.id),
+            h(TypeBadge, { type: m.type, domain: m.domain }),
+            h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-text-tertiary)', marginLeft: 'auto', flexShrink: 0 } },
+              `重要性 ${Math.round((m.importance || 0) * 100)}% · 读取 ${m.reads || 0} 次`)),
+          h('div', { style: { fontSize: 13, color: 'var(--dsw-alias-text-secondary)', wordBreak: 'break-all' } },
+            m.text || '(无正文)'))))
       }
 
       // ---- 事件流 ----
