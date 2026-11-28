@@ -20,6 +20,8 @@
 #include <ctime>
 #include <algorithm>
 #include <unordered_map>
+#include <filesystem>
+#include <fstream>
 #include "../third_party/nlohmann/json.hpp"
 
 namespace shiguan {
@@ -394,7 +396,18 @@ int serve(const std::string& root, const std::string& db_path,
                         write_memory(root, m, txt);
                         event_log(db_path, "convention", "created", "distilled create cnt=" + std::to_string(cnt));
                     }
-                    rebuild_from_disk(root, db_path, S.tok, S.emb);
+                    // 增量索引（O(1)）
+                    {
+                        Meta cm;
+                        std::vector<StoredEntry> all;
+                        scan_ltm(root, all);
+                        for (auto& e : all) if (e.meta.id == "convention") cm = e.meta;
+                        IndexRow nr;
+                        nr.meta = cm;
+                        nr.path = ltm_dir(root, cm) + "/convention.md";
+                        nr.vec = S.emb.embed(S.tok.encode(txt));
+                        index_put(db_path, nr);
+                    }
                     S.mark_dirty();
                     resp["updated"] = true;
                 } else {
@@ -422,6 +435,206 @@ int serve(const std::string& root, const std::string& db_path,
             d.exec("DELETE FROM events WHERE detail LIKE '%(backfill)%';");
             resp["deleted"] = d.changes();
             d.close();
+        } else if (op == "get") {
+            // 读取单条记忆全文与元数据（面板编辑/审计用）
+            std::string id = req.value("id", "");
+            if (id.empty()) resp["error"] = "id required";
+            else if (!S.ensure_loaded()) resp["error"] = "load failed";
+            else {
+                int found = -1;
+                for (size_t i = 0; i < S.idx.size(); i++)
+                    if (S.idx[i].meta.id == id) { found = (int)i; break; }
+                if (found < 0) resp["error"] = "not found";
+                else {
+                    const auto& r = S.idx[found];
+                    resp["id"] = r.meta.id;
+                    resp["domain"] = r.meta.domain;
+                    resp["type"] = r.meta.type;
+                    resp["cluster"] = r.meta.cluster;
+                    resp["importance"] = r.meta.importance;
+                    resp["reads"] = r.meta.reads;
+                    resp["level"] = r.meta.level;
+                    resp["state"] = r.meta.state;
+                    resp["created"] = r.meta.created;
+                    resp["last_read"] = r.meta.last_read;
+                    resp["text"] = (size_t)found < S.texts.size() ? S.texts[found] : "";
+                }
+            }
+        } else if (op == "correct") {
+            // 手动修正记忆正文（可审计：事件 corrected）
+            std::string id = req.value("id", "");
+            std::string text = req.value("text", "");
+            if (id.empty() || text.empty()) resp["error"] = "id/text required";
+            else if (!S.ensure_loaded()) resp["error"] = "load failed";
+            else {
+                int found = -1;
+                for (size_t i = 0; i < S.idx.size(); i++)
+                    if (S.idx[i].meta.id == id) { found = (int)i; break; }
+                if (found < 0) resp["error"] = "not found";
+                else {
+                    Meta m = S.idx[found].meta;
+                    m.last_read = (int64_t)std::time(nullptr);
+                    write_memory(root, m, text);
+                    event_log(db_path, id, "corrected", "manual edit len=" + std::to_string(text.size()));
+                    {
+                        IndexRow nr;
+                        nr.meta = m;
+                        nr.path = ltm_dir(root, m) + "/" + m.id + ".md";
+                        nr.vec = S.emb.embed(S.tok.encode(text));
+                        index_put(db_path, nr);
+                    }
+                    S.mark_dirty();
+                    resp["corrected"] = id;
+                }
+            }
+        } else if (op == "delete") {
+            // 手动删除记忆（可审计：事件 deleted；文件与索引同步移除）
+            std::string id = req.value("id", "");
+            if (id.empty()) resp["error"] = "id required";
+            else if (!S.ensure_loaded()) resp["error"] = "load failed";
+            else {
+                int found = -1;
+                for (size_t i = 0; i < S.idx.size(); i++)
+                    if (S.idx[i].meta.id == id) { found = (int)i; break; }
+                if (found < 0) resp["error"] = "not found";
+                else {
+                    std::error_code ec;
+                    std::filesystem::remove(S.idx[found].path, ec);
+                    event_log(db_path, id, "deleted", "manual delete: " + S.idx[found].path);
+                    index_remove(db_path, id);
+                    S.mark_dirty();
+                    resp["deleted"] = id;
+                }
+            }
+        } else if (op == "pin") {
+            // 手动调整重要性（干预概率检索的权重；可审计：事件 pinned）
+            std::string id = req.value("id", "");
+            float importance = (float)req.value("importance", 0.9);
+            if (importance < 0) importance = 0;
+            if (importance > 1) importance = 1;
+            if (id.empty()) resp["error"] = "id required";
+            else if (!S.ensure_loaded()) resp["error"] = "load failed";
+            else {
+                int found = -1;
+                for (size_t i = 0; i < S.idx.size(); i++)
+                    if (S.idx[i].meta.id == id) { found = (int)i; break; }
+                if (found < 0) resp["error"] = "not found";
+                else {
+                    StoredEntry se;
+                    std::vector<StoredEntry> all;
+                    scan_ltm(root, all);
+                    for (auto& e : all) if (e.meta.id == id) se = e;
+                    Meta m = se.meta;
+                    m.importance = importance;
+                    m.last_read = (int64_t)std::time(nullptr);
+                    write_memory(root, m, se.text);
+                    event_log(db_path, id, "pinned",
+                              "importance=" + std::to_string(importance));
+                    {
+                        IndexRow nr;
+                        nr.meta = m;
+                        nr.path = S.idx[found].path;
+                        nr.vec = S.idx[found].vec;
+                        index_put(db_path, nr);
+                    }
+                    S.mark_dirty();
+                    resp["pinned"] = id;
+                    resp["importance"] = importance;
+                }
+            }
+        } else if (op == "export") {
+            // 生态互操作：全量导出（JSON Lines，含元数据与事件轨迹），可备份/迁移/同步
+            std::string format = req.value("format", "jsonl");
+            std::string out = req.value("out", "");
+            if (out.empty()) {
+                std::error_code ec;
+                std::filesystem::create_directories(root + "/exports", ec);
+                out = root + "/exports/shiguan-export-" + std::to_string((int64_t)std::time(nullptr)) +
+                      (format == "md" ? ".md" : ".jsonl");
+            }
+            std::vector<StoredEntry> entries;
+            scan_ltm(root, entries);
+            std::ofstream of(out, std::ios::binary);
+            if (!of) resp["error"] = "open failed: " + out;
+            else {
+                int n = 0;
+                if (format == "md") {
+                    of << "# 史官记忆导出\n\n> 共 " << entries.size() << " 条；格式：Markdown（可读/可迁移）\n\n";
+                    for (auto& e : entries) {
+                        of << "## [" << e.meta.id << "] " << e.meta.domain << "/" << e.meta.type
+                           << " (importance=" << e.meta.importance << ", reads=" << e.meta.reads
+                           << ", level=" << e.meta.level << ")\n\n" << e.text << "\n\n---\n\n";
+                        n++;
+                    }
+                } else {
+                    for (auto& e : entries) {
+                        json j;
+                        j["id"] = e.meta.id;
+                        j["domain"] = e.meta.domain;
+                        j["type"] = e.meta.type;
+                        j["cluster"] = e.meta.cluster;
+                        j["state"] = e.meta.state;
+                        j["importance"] = e.meta.importance;
+                        j["created"] = e.meta.created;
+                        j["last_read"] = e.meta.last_read;
+                        j["reads"] = e.meta.reads;
+                        j["level"] = e.meta.level;
+                        j["text"] = e.text;
+                        // 容错：非法 UTF-8 字节替换而非抛异常（历史导入可能含异常字节）
+                        of << j.dump(-1, ' ', false, json::error_handler_t::replace) << "\n";
+                        n++;
+                    }
+                }
+                of.close();
+                resp["exported"] = n;
+                resp["format"] = format;
+                resp["path"] = out;
+            }
+        } else if (op == "importjson") {
+            // 从导出 JSONL 导入（按 id 幂等；已存在则跳过，内容不同走 supersede 合并）
+            std::string in = req.value("file", "");
+            if (in.empty()) resp["error"] = "file required";
+            else if (!S.ensure_loaded()) resp["error"] = "load failed";
+            else {
+                std::ifstream inf(in, std::ios::binary);
+                if (!inf) resp["error"] = "open failed: " + in;
+                else {
+                    int imported = 0, skipped = 0, merged = 0, failed = 0, total = 0;
+                    std::string line;
+                    while (std::getline(inf, line)) {
+                        if (line.empty()) continue;
+                        total++;
+                        try {
+                            json j = json::parse(line);
+                            std::string id = j.value("id", "");
+                            std::string text = j.value("text", "");
+                            std::string domain = j.value("domain", "global");
+                            std::string type = j.value("type", "fact");
+                            float imp = (float)j.value("importance", 0.5);
+                            int reads = j.value("reads", 0);
+                            if (id.empty() || text.empty()) { failed++; continue; }
+                            // 已存在则跳过
+                            bool exists = false;
+                            for (auto& r : S.idx) if (r.meta.id == id) { exists = true; break; }
+                            if (exists) { skipped++; continue; }
+                            int r = upsert_ltm(root, db_path, id, domain, type, imp, reads, text,
+                                               S.tok, S.emb);
+                            if (r == 1) imported++;
+                            else if (r == 2) merged++;
+                            else failed++;
+                        } catch (...) { failed++; }
+                    }
+                    if (imported + merged > 0) {
+                        rebuild_from_disk(root, db_path, S.tok, S.emb);
+                        S.mark_dirty();
+                    }
+                    resp["imported"] = imported;
+                    resp["skipped"] = skipped;
+                    resp["merged"] = merged;
+                    resp["failed"] = failed;
+                    resp["total"] = total;
+                }
+            }
         } else if (op == "list") {
             if (!S.ensure_loaded()) { resp["error"] = "load failed"; }
             else {
