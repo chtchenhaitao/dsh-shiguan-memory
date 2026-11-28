@@ -236,6 +236,32 @@ window.__ModuleLoader__.load({
       if (focus) {
         const evs = events.filter((e) => e.id === focus).sort((a, b) => a.ts - b.ts)
         const entry = byId[focus]
+        // 已删除/已合并的记忆：只有轨迹、没有正文 → 明确提示，避免"点进去是空的"困惑
+        if (!entry) {
+          return h('div', { style: { padding: 16 } },
+            h('div', { style: { marginBottom: 10, display: 'flex', alignItems: 'center', gap: 8 } },
+              h('button', { onClick: () => setFocus(null) }, '← 返回'),
+              h('b', null, focus),
+              h('span', {
+                style: { background: '#7f8c8d', color: '#fff', borderRadius: 4, padding: '0 6px', fontSize: 11, lineHeight: '18px' },
+              }, '已删除')),
+            h('div', {
+              style: {
+                background: 'var(--dsw-alias-bg-secondary)', borderRadius: 8, padding: 12,
+                fontSize: 13, marginBottom: 12, color: 'var(--dsw-alias-text-secondary)',
+              },
+            }, '这条记忆已被删除或合并（正文不再保留），下面仅显示它曾经的变更轨迹。'),
+            h('div', { style: { fontSize: 13, fontWeight: 600, marginBottom: 6 } }, '变更轨迹（全程可审计）'),
+            evs.length === 0 ? h('div', { style: { color: 'var(--dsw-alias-text-tertiary)' } }, '暂无轨迹') :
+              h('div', {},
+                evs.map((ev) => h('div', {
+                  key: ev.ts + ev.type + Math.random().toString(36).slice(2, 5),
+                  style: { display: 'flex', gap: 8, alignItems: 'flex-start', padding: '6px 0', borderBottom: '1px solid var(--dsw-alias-divider)' },
+                },
+                h('span', null, TYPE_ICON[ev.type] || '•'),
+                h('div', { style: { flex: 1, fontSize: 13 } }, humanize(ev, entry)),
+                h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-text-tertiary)', flexShrink: 0 } }, relTime(ev.ts))))))
+        }
         const doCorrect = async () => {
           if (editText == null || editText.trim() === '') return
           setBusy(true); setNotice('')
@@ -402,7 +428,9 @@ window.__ModuleLoader__.load({
               h('div', { style: { flex: 1, fontSize: 13, lineHeight: 1.5 } },
                 humanize(ev, byId[ev.id]),
                 h('div', { style: { marginTop: 3 } },
-                  byId[ev.id] ? h(TypeBadge, { type: byId[ev.id].type, domain: byId[ev.id].domain }) : null)),
+                  byId[ev.id]
+                    ? h(TypeBadge, { type: byId[ev.id].type, domain: byId[ev.id].domain })
+                    : h(Badge, { text: '已删除（仅轨迹）', border: true }))),
               h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-text-tertiary)', flexShrink: 0, marginTop: 2 } },
                 relTime(ev.ts))))))
       }
