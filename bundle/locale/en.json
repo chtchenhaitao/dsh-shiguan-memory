@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Shiguan memory engine",
+    "description": "Probabilistic long-term memory engine (C++, local): relevance-ranked snapshot injection and mem_read / mem_write / mem_confirm / mem_stats tools. Model writes go to a confirmation queue; user and rule memories are exempt from forgetting. Data lives in D:\\deep_seek_Memory."
+  }
+}
