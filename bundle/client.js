@@ -1,0 +1,358 @@
+window.__ModuleLoader__.load({
+  id: 'dsh-shiguan-memory',
+  factory(require) {
+    const React = require('react')
+    const h = React.createElement
+
+    const TYPE_ICON = {
+      created: '🆕', read: '📖', compressed: '🗜️', archived: '🗄️',
+      revived: '💡', deleted: '❌', superseded: '🔀', skipped: '⏭️',
+      temp_archived: '🗄️', pend_confirmed: '✅', pend_expired: '⏳',
+    }
+    const TYPE_WORD = {
+      created: '创建', read: '被读取', compressed: '压缩', archived: '归档',
+      revived: '复活', deleted: '删除', superseded: '合并', skipped: '跳过',
+      temp_archived: '临时归档', pend_confirmed: '确认入库', pend_expired: '待确认过期',
+    }
+    const TYPE_META = {
+      fact: { label: '事实', color: '#3aa655' },
+      rule: { label: '规则', color: '#9b59b6' },
+      user: { label: '用户要求', color: '#c0392b' },
+      temp: { label: '临时', color: '#7f8c8d' },
+    }
+    const DOMAIN_LABEL = {
+      global: '通用', local: '本机', dev: '开发', game: '游戏', wechat: '微信', project: '项目',
+    }
+
+    function Badge({ text, color, border }) {
+      return h('span', {
+        style: {
+          background: color || 'transparent',
+          color: color ? '#fff' : 'var(--dsw-alias-text-secondary)',
+          border: color ? 'none' : '1px solid var(--dsw-alias-divider)',
+          borderRadius: 4, padding: '0 6px', fontSize: 11, lineHeight: '18px',
+          whiteSpace: 'nowrap', flexShrink: 0,
+        },
+      }, text)
+    }
+    function TypeBadge({ type, domain }) {
+      const m = TYPE_META[type] || { label: type, color: '#888' }
+      return h('span', { style: { display: 'inline-flex', gap: 4, alignItems: 'center', flexShrink: 0 } },
+        h(Badge, { text: m.label, color: m.color }),
+        h(Badge, { text: DOMAIN_LABEL[domain] || domain }))
+    }
+
+    function relTime(ts) {
+      const diff = Date.now() / 1000 - ts
+      if (diff < 60) return '刚刚'
+      if (diff < 3600) return Math.floor(diff / 60) + ' 分钟前'
+      if (diff < 86400) return Math.floor(diff / 3600) + ' 小时前'
+      if (diff < 86400 * 30) return Math.floor(diff / 86400) + ' 天前'
+      const d = new Date(ts * 1000)
+      return `${d.getMonth() + 1}月${d.getDate()}日`
+    }
+    function parseDetail(detail) {
+      const out = { level: '', len: '', sim: '', reads: '', target: '' }
+      if (!detail) return out
+      const lv = detail.match(/^L(\d)/)
+      if (lv) out.level = lv[1]
+      const len = detail.match(/(\d+)->(\d+)/)
+      if (len) out.len = len[1] + ' → ' + len[2] + ' 字'
+      const sim = detail.match(/sim=([0-9.]+)/)
+      if (sim) out.sim = Math.round(Number(sim[1]) * 100) + '%'
+      const rd = detail.match(/reads=(\d+)/)
+      if (rd) out.reads = rd[1]
+      const tg = detail.match(/merged into (\S+)/)
+      if (tg) out.target = tg[1]
+      return out
+    }
+    function humanize(ev, entry) {
+      const d = parseDetail(ev.detail)
+      const name = entry?.text ? entry.text.slice(0, 36) + (entry.text.length > 36 ? '…' : '') : ev.id
+      switch (ev.type) {
+        case 'created': return `创建了记忆「${name}」`
+        case 'read': return `被读取${d.reads ? '（累计 ' + d.reads + ' 次）' : ''}：「${name}」`
+        case 'compressed': return `压缩到 L${d.level}${d.len ? '（' + d.len + '）' : ''}：「${name}」`
+        case 'archived': return `归档：「${name}」`
+        case 'revived': return `复活了记忆：「${name}」`
+        case 'deleted': return `彻底删除：「${ev.id}」`
+        case 'superseded': return `合并进 ${d.target}：「${name}」`
+        case 'pend_confirmed': return `待确认记忆转正：「${name}」`
+        case 'pend_expired': return `待确认记忆过期归档：「${ev.id}」`
+        case 'temp_archived': return `临时记忆到期归档：「${name}」`
+        case 'skipped': return `跳过重复写入：「${name}」`
+        default: return `${ev.type}：${ev.id}`
+      }
+    }
+
+    function StatCard({ label, value }) {
+      return h('div', {
+        style: {
+          background: 'var(--dsw-alias-bg-secondary)', borderRadius: 8, padding: '10px 14px',
+          minWidth: 90, textAlign: 'center',
+        },
+      },
+      h('div', { style: { fontSize: 20, fontWeight: 700 } }, String(value)),
+      h('div', { style: { fontSize: 12, color: 'var(--dsw-alias-text-tertiary)', marginTop: 2 } }, label))
+    }
+
+    function TrajectoryView() {
+      const [data, setData] = React.useState(null)
+      const [error, setError] = React.useState('')
+      const [q, setQ] = React.useState('')
+      const [view, setView] = React.useState('cats') // cats | feed | lanes
+      const [cat, setCat] = React.useState(null)     // 聚焦类别 key
+      const [focus, setFocus] = React.useState(null) // 聚焦记忆 id
+
+      const load = React.useCallback(() => {
+        Promise.all([
+          fetch('/shiguan/api/history?limit=3000').then((r) => r.json()),
+          fetch('/shiguan/api/entries').then((r) => r.json()),
+        ]).then(([hres, eres]) => {
+          if (!hres.ok) throw new Error(hres.error || 'history failed')
+          setData({ events: hres.events || [], entries: eres.entries || [] })
+          setError('')
+        }).catch((e) => setError('加载失败: ' + String(e)))
+      }, [])
+
+      React.useEffect(() => { load() }, [load])
+
+      if (error) {
+        return h('div', { style: { padding: 16, color: 'var(--dsw-alias-text-tertiary)' } },
+          error, h('button', { onClick: load, style: { marginLeft: 8 } }, '重试'))
+      }
+      if (!data) return h('div', { style: { padding: 16, color: 'var(--dsw-alias-text-tertiary)' } }, '加载中…')
+
+      const { events, entries } = data
+      const byId = {}
+      entries.forEach((e) => { byId[e.id] = e })
+      const latestTs = {}
+      events.forEach((ev) => {
+        if (!latestTs[ev.id] || ev.ts > latestTs[ev.id]) latestTs[ev.id] = ev.ts
+      })
+
+      // ---- 归类：语义簇（HAC 子簇）优先；无簇的按类型归"其他" ----
+      const cats = {}
+      entries.forEach((e) => {
+        let key
+        if (e.cluster && e.cluster.includes('/')) {
+          key = 'c:' + e.cluster.split('/').pop() // 子簇名
+        } else {
+          key = 't:' + e.type
+        }
+        if (!cats[key]) cats[key] = []
+        cats[key].push(e)
+      })
+      const catList = Object.entries(cats).map(([key, members]) => {
+        const rep = members.slice().sort((a, b) => (b.importance || 0) - (a.importance || 0))[0]
+        const types = {}
+        members.forEach((m) => { types[m.type] = (types[m.type] || 0) + 1 })
+        const mainType = Object.entries(types).sort((a, b) => b[1] - a[1])[0][0]
+        const latest = members.reduce((mx, m) => Math.max(mx, latestTs[m.id] || 0), 0)
+        const isOther = key.startsWith('t:')
+        return {
+          key,
+          title: isOther ? `其他·${TYPE_META[mainType]?.label || mainType}` : (rep?.text || key).slice(0, 24),
+          members,
+          mainType,
+          latest,
+          isOther,
+        }
+      }).sort((a, b) => b.latest - a.latest)
+
+      const weekAgo = Date.now() / 1000 - 7 * 86400
+      const weekEvents = events.filter((e) => e.ts >= weekAgo).length
+
+      const filteredCats = catList.filter((c) => {
+        if (!q) return true
+        const qq = q.toLowerCase()
+        return c.title.toLowerCase().includes(qq) ||
+          c.members.some((m) => (m.text || '').toLowerCase().includes(qq) || m.id.toLowerCase().includes(qq))
+      })
+
+      const toolbar = h('div', {
+        style: { marginBottom: 12, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' },
+      },
+      h('input', { placeholder: '搜索类别 / 记忆内容', value: q, onChange: (e) => setQ(e.target.value), style: { padding: '4px 8px', flex: 1, minWidth: 140 } }),
+      h('button', { onClick: () => { setView(view === 'cats' ? 'feed' : 'cats'); setCat(null) }, style: { padding: '4px 10px' } },
+        view === 'cats' ? '看事件流' : '看类别'),
+      h('button', { onClick: () => { setView(view === 'lanes' ? 'cats' : 'lanes'); setCat(null) }, style: { padding: '4px 10px' } },
+        view === 'lanes' ? '看类别' : '按记忆查看'),
+      h('button', { onClick: load, style: { padding: '4px 10px' } }, '刷新'))
+
+      // ---- Level 3：单记忆轨迹 ----
+      if (focus) {
+        const evs = events.filter((e) => e.id === focus).sort((a, b) => a.ts - b.ts)
+        const entry = byId[focus]
+        return h('div', { style: { padding: 16 } },
+          h('div', { style: { marginBottom: 10, display: 'flex', alignItems: 'center', gap: 8 } },
+            h('button', { onClick: () => setFocus(null) }, '← 返回'),
+            h('b', null, focus),
+            entry ? h(TypeBadge, { type: entry.type, domain: entry.domain }) : null,
+            h('span', { style: { fontSize: 12, color: 'var(--dsw-alias-text-tertiary)' } },
+              entry ? `读取 ${entry.reads} 次 · 压缩级 L${entry.level}` : '')),
+          entry?.text ? h('div', {
+            style: {
+              background: 'var(--dsw-alias-bg-secondary)', borderRadius: 8, padding: 10,
+              fontSize: 13, marginBottom: 12, wordBreak: 'break-all',
+            },
+          }, entry.text) : null,
+          h('div', { style: { fontSize: 13, fontWeight: 600, marginBottom: 6 } }, '变更轨迹'),
+          evs.length === 0 ? h('div', { style: { color: 'var(--dsw-alias-text-tertiary)' } }, '暂无轨迹') :
+            h('div', {},
+              evs.map((ev) => h('div', {
+                key: ev.ts + ev.type + Math.random().toString(36).slice(2, 5),
+                style: {
+                  display: 'flex', gap: 8, alignItems: 'flex-start', padding: '6px 0',
+                  borderBottom: '1px solid var(--dsw-alias-divider)',
+                },
+              },
+              h('span', null, TYPE_ICON[ev.type] || '•'),
+              h('div', { style: { flex: 1, fontSize: 13 } }, humanize(ev, entry)),
+              h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-text-tertiary)', flexShrink: 0 } }, relTime(ev.ts))))))
+      }
+
+      // ---- Level 2：类别内成员 ----
+      if (cat) {
+        const c = catList.find((x) => x.key === cat)
+        if (!c) { setCat(null); return null }
+        return h('div', { style: { padding: 16 } },
+          h('div', { style: { marginBottom: 10, display: 'flex', alignItems: 'center', gap: 8 } },
+            h('button', { onClick: () => setCat(null) }, '← 返回类别'),
+            h('b', null, c.title),
+            h(Badge, { text: c.members.length + ' 条', border: true })),
+          c.members.slice().sort((a, b) => (latestTs[b.id] || 0) - (latestTs[a.id] || 0))
+            .map((m) => h('div', {
+              key: m.id,
+              onClick: () => setFocus(m.id),
+              style: {
+                padding: '10px 8px', borderBottom: '1px solid var(--dsw-alias-divider)',
+                cursor: 'pointer',
+              },
+            },
+            h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', marginBottom: 4 } },
+              h('span', { style: { fontSize: 12, fontWeight: 600 } }, m.id),
+              h(TypeBadge, { type: m.type, domain: m.domain }),
+              h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-text-tertiary)', marginLeft: 'auto', flexShrink: 0 } },
+                latestTs[m.id] ? relTime(latestTs[m.id]) : '')),
+            h('div', { style: { fontSize: 13, color: 'var(--dsw-alias-text-secondary)', wordBreak: 'break-all' } },
+              m.text || '(无正文)'))))
+      }
+
+      // ---- Level 1（默认）：类别列表 ----
+      if (view === 'cats') {
+        return h('div', { style: { padding: 16 } },
+          h('div', { style: { display: 'flex', gap: 10, marginBottom: 12 } },
+            h(StatCard, { label: '记忆总数', value: entries.length }),
+            h(StatCard, { label: '类别数', value: catList.length }),
+            h(StatCard, { label: '近 7 天事件', value: weekEvents }),
+            h(StatCard, { label: '事件总数', value: events.length })),
+          toolbar,
+          filteredCats.length === 0
+            ? h('div', { style: { color: 'var(--dsw-alias-text-tertiary)' } }, '没有匹配的类别')
+            : h('div', {},
+              filteredCats.map((c) => h('div', {
+                key: c.key,
+                onClick: () => setCat(c.key),
+                style: {
+                  display: 'flex', gap: 10, alignItems: 'center', padding: '10px 8px',
+                  borderBottom: '1px solid var(--dsw-alias-divider)', cursor: 'pointer',
+                },
+              },
+              h('span', { style: { fontSize: 18 } }, c.isOther ? '🗂️' : '📁'),
+              h('div', { style: { flex: 1, minWidth: 0 } },
+                h('div', { style: { fontSize: 13, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+                  c.title),
+                h('div', { style: { display: 'flex', gap: 6, marginTop: 4 } },
+                  h(Badge, { text: c.members.length + ' 条记忆', border: true }),
+                  h(TypeBadge, { type: c.mainType, domain: c.members[0]?.domain }))),
+              h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-text-tertiary)', flexShrink: 0 } },
+                c.latest ? relTime(c.latest) : '')))))
+      }
+
+      // ---- 事件流 ----
+      if (view === 'feed') {
+        const filtered = events.filter((ev) => {
+          if (!q) return true
+          const qq = q.toLowerCase()
+          const text = (byId[ev.id]?.text || '') + ev.id + ev.detail
+          return text.toLowerCase().includes(qq)
+        }).sort((a, b) => b.ts - a.ts)
+        return h('div', { style: { padding: 16 } },
+          toolbar,
+          filtered.length === 0
+            ? h('div', { style: { color: 'var(--dsw-alias-text-tertiary)' } }, '没有匹配的事件')
+            : h('div', {},
+              filtered.slice(0, 50).map((ev) => h('div', {
+                key: ev.ts + ev.type + Math.random().toString(36).slice(2, 5),
+                onClick: () => setFocus(ev.id),
+                style: {
+                  display: 'flex', gap: 10, alignItems: 'flex-start', padding: '8px 6px',
+                  borderBottom: '1px solid var(--dsw-alias-divider)', cursor: 'pointer',
+                },
+              },
+              h('span', { style: { fontSize: 16, lineHeight: 1.3 } }, TYPE_ICON[ev.type] || '•'),
+              h('div', { style: { flex: 1, fontSize: 13, lineHeight: 1.5 } },
+                humanize(ev, byId[ev.id]),
+                h('div', { style: { marginTop: 3 } },
+                  byId[ev.id] ? h(TypeBadge, { type: byId[ev.id].type, domain: byId[ev.id].domain }) : null)),
+              h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-text-tertiary)', flexShrink: 0, marginTop: 2 } },
+                relTime(ev.ts))))))
+      }
+
+      // ---- 泳道（最近有事件的 20 条） ----
+      {
+        const laneIds = Object.keys(latestTs).sort((a, b) => latestTs[b] - latestTs[a]).slice(0, 20)
+        const tsAll = events.map((e) => e.ts)
+        const tsMin = Math.min(...tsAll, Date.now() / 1000 - 1)
+        const tsMax = Math.max(...tsAll, Date.now() / 1000)
+        const colorOf = (t) => (TYPE_META[t] ? TYPE_META[t].color : '#555')
+        return h('div', { style: { padding: 16 } },
+          toolbar,
+          h('div', { style: { fontSize: 12, color: 'var(--dsw-alias-text-tertiary)', marginBottom: 8 } },
+            `最近有事件的 ${laneIds.length} 条记忆`),
+          laneIds.map((id) => {
+            const evs = events.filter((ev) => ev.id === id).sort((a, b) => a.ts - b.ts)
+            const entry = byId[id]
+            return h('div', {
+              key: id,
+              onClick: () => setFocus(id),
+              style: { display: 'flex', alignItems: 'center', gap: 8, padding: '2px 0', cursor: 'pointer' },
+            },
+            h('span', {
+              style: {
+                width: 8, height: 8, borderRadius: '50%', flexShrink: 0,
+                background: colorOf(entry?.type),
+              },
+            }),
+            h('div', {
+              title: id + (entry ? ` · ${TYPE_META[entry.type]?.label} · ${DOMAIN_LABEL[entry.domain] || entry.domain}` : ''),
+              style: { width: 120, fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flexShrink: 0 },
+            }, id),
+            h('div', { style: { flex: 1, position: 'relative', height: 12, background: 'var(--dsw-alias-bg-secondary)', borderRadius: 6 } },
+              evs.map((ev) => h('span', {
+                key: ev.ts + ev.type,
+                title: `${TYPE_WORD[ev.type]} · ${ev.detail}`,
+                style: {
+                  position: 'absolute', left: ((ev.ts - tsMin) / Math.max(1, tsMax - tsMin)) * 100 + '%',
+                  top: '50%', width: 8, height: 8, marginTop: -4, marginLeft: -4,
+                  borderRadius: '50%', background: colorOf(ev.type === 'created' ? (entry?.type || 'fact') : ev.type) || '#555', cursor: 'pointer',
+                },
+              }))))
+          }))
+      }
+    }
+
+    return {
+      inject: ['slots'],
+      apply(ctx) {
+        ctx.slots.inject('conversation.view', () => ctx.slots.register({
+          name: 'conversation.view',
+          id: 'shiguan-history',
+          order: 35,
+          label: () => '记忆轨迹',
+        }, (props) => h(TrajectoryView, props)))
+      },
+    }
+  },
+})
