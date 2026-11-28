@@ -220,10 +220,15 @@ int upsert_ltm(const std::string& root, const std::string& db_path,
         e.meta.last_read = now;
         e.meta.reads++;
         if (!write_memory(root, e.meta, e.text)) return 0; // 校验失败（非法 id/域）
-        // 旧文进入历史区
-        std::ofstream f(fs::u8path(ltm_dir(root, e.meta) + "/" + e.meta.id + ".md"),
-                        std::ios::app | std::ios::binary);
-        if (f) f << "<!-- old: " << old << " -->\n";
+        // 旧文进入独立历史区（不再污染正文：此前 append 到 .md 正文导致可读性变差）
+        try {
+            std::string hdir = root + "/history";
+            std::error_code hec;
+            std::filesystem::create_directories(fs::u8path(hdir), hec);
+            std::ofstream hf(fs::u8path(hdir + "/" + e.meta.id + ".md"),
+                             std::ios::app | std::ios::binary);
+            if (hf) hf << "---\n[superseded at " << now << "]\n" << old << "\n";
+        } catch (...) {}
         std::cout << "[supersede] " << id << " -> " << e.meta.id
                   << " (sim=" << best << ")\n";
         event_log(db_path, id, "superseded", "merged into " + e.meta.id
