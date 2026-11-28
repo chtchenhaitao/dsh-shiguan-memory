@@ -117,6 +117,57 @@ bool rebuild_index(const std::string& db_path,
     return true;
 }
 
+// 单条增量索引：upsert entries+vectors（表缺失时自动建）
+bool index_put(const std::string& db_path, const IndexRow& r) {
+    Database db;
+    if (!db.open(db_path)) return false;
+    db.exec("CREATE TABLE IF NOT EXISTS events ("
+            "seq INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, mem_id TEXT,"
+            "type TEXT, detail TEXT);");
+    db.exec("CREATE TABLE IF NOT EXISTS entries ("
+            "id TEXT PRIMARY KEY, path TEXT, domain TEXT, type TEXT, cluster TEXT,"
+            "state TEXT, importance REAL, created INTEGER, last_read INTEGER,"
+            "reads INTEGER, level INTEGER);");
+    db.exec("CREATE TABLE IF NOT EXISTS vectors (id TEXT PRIMARY KEY, dim INTEGER, vec BLOB);");
+    db.exec("BEGIN;");
+    db.exec("INSERT OR REPLACE INTO entries VALUES ('" + esc(r.meta.id) + "','"
+            + esc(r.path) + "','" + esc(r.meta.domain) + "','" + esc(r.meta.type)
+            + "','" + esc(r.meta.cluster) + "','" + esc(r.meta.state) + "',"
+            + std::to_string(r.meta.importance) + ","
+            + std::to_string(r.meta.created) + "," + std::to_string(r.meta.last_read)
+            + "," + std::to_string(r.meta.reads) + "," + std::to_string(r.meta.level) + ");");
+    if (!r.vec.empty()) {
+        std::string blob(r.vec.size() * sizeof(float), '\0');
+        std::memcpy(blob.data(), r.vec.data(), blob.size());
+        sqlite3_stmt* st = nullptr;
+        sqlite3_prepare_v2(db.raw, "INSERT OR REPLACE INTO vectors VALUES (?,?,?);",
+                           -1, &st, nullptr);
+        sqlite3_bind_text(st, 1, r.meta.id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(st, 2, (int)r.vec.size());
+        sqlite3_bind_blob(st, 3, blob.data(), (int)blob.size(), SQLITE_TRANSIENT);
+        sqlite3_step(st);
+        sqlite3_finalize(st);
+    }
+    db.exec("COMMIT;");
+    db.close();
+    return true;
+}
+
+// 单条删除：entries/vectors/edges/aliases 联动清理
+bool index_remove(const std::string& db_path, const std::string& id) {
+    Database db;
+    if (!db.open(db_path)) return false;
+    std::string q = esc(id);
+    db.exec("BEGIN;");
+    db.exec("DELETE FROM entries WHERE id='" + q + "';");
+    db.exec("DELETE FROM vectors WHERE id='" + q + "';");
+    db.exec("DELETE FROM edges WHERE a='" + q + "' OR b='" + q + "';");
+    db.exec("DELETE FROM aliases WHERE id='" + q + "';");
+    db.exec("COMMIT;");
+    db.close();
+    return true;
+}
+
 bool load_edges(const std::string& db_path, std::vector<Edge>& out) {
     sqlite3* db = nullptr;
     if (sqlite3_open(db_path.c_str(), &db) != SQLITE_OK) return false;
