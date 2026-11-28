@@ -29,6 +29,8 @@ struct StoredEntry {
 //   <root>/archive/<id>.md   <root>/pending/<id>.md
 //   <root>/meta/index.db  meta/deletions.log  meta/backup/
 std::string ltm_dir(const std::string& root, const Meta& m);
+// 名称合法性校验（防路径注入）：非空、≤128、仅 [A-Za-z0-9_.-]、不含 ".."
+bool valid_name(const std::string& s);
 bool write_memory(const std::string& root, const Meta& m, const std::string& text);
 bool scan_ltm(const std::string& root, std::vector<StoredEntry>& out);
 // 通用目录扫描（archive/pending 复用同一 front matter 格式）
