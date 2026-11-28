@@ -1,0 +1,403 @@
+#include "server.h"
+#include "tokenizer.h"
+#include "embedder.h"
+#include "retrieve.h"
+#include "store.h"
+#include "db.h"
+#include "migrate.h"
+#include "graph.h"
+#include "lifecycle.h"
+#include "forget.h"
+#include "revive.h"
+#include "cluster.h"
+#include "resources.h"
+#include "bm25.h"
+#define NOMINMAX
+#include <windows.h>
+#include <iostream>
+#include <string>
+#include <vector>
+#include <ctime>
+#include <algorithm>
+#include <unordered_map>
+#include "../third_party/nlohmann/json.hpp"
+
+namespace shiguan {
+
+using json = nlohmann::json;
+
+struct ServeState {
+    std::string root, db;
+    std::string exe_dir, models_dir;
+    Tokenizer tok;
+    Embedder emb;
+    int threads = 2;
+    bool loaded = false;
+    // 缓存（变更操作后置脏重载）
+    std::vector<IndexRow> idx;
+    std::vector<Edge> edges;
+    std::vector<std::string> texts;
+    Bm25Index bm;
+    bool dirty = true;
+
+    bool ensure_loaded() {
+        if (!loaded) {
+            if (!tok.load(models_dir + "/tokenizer.json")) return false;
+            if (!emb.load(exe_dir + "/onnxruntime.dll",
+                          models_dir + "/model_quantized.onnx", threads)) return false;
+            loaded = true;
+        }
+        if (dirty) {
+            idx.clear();
+            edges.clear();
+            load_index(db, idx);
+            load_edges(db, edges);
+            // BM25 索引：正文来自真源
+            std::vector<StoredEntry> ltm_entries;
+            scan_ltm(root, ltm_entries);
+            std::unordered_map<std::string, std::string> text_by_id;
+            for (auto& e : ltm_entries) text_by_id[e.meta.id] = e.text;
+            texts.clear();
+            for (auto& r : idx)
+                texts.push_back(text_by_id.count(r.meta.id) ? text_by_id[r.meta.id] : "");
+            bm.build(texts);
+            dirty = false;
+        }
+        return true;
+    }
+    void mark_dirty() { dirty = true; }
+};
+
+static std::string exe_dir() {
+    char buf[MAX_PATH];
+    GetModuleFileNameA(nullptr, buf, MAX_PATH);
+    std::string p = buf;
+    auto pos = p.find_last_of("\\/");
+    return pos == std::string::npos ? std::string(".") : p.substr(0, pos);
+}
+
+// UTF-8 安全摘要：按码点截断（不切断多字节字符）、控制字符替换为空格
+static std::string safe_snippet(const std::string& s, size_t maxb) {
+    std::string t;
+    size_t i = 0;
+    while (i < s.size() && t.size() < maxb) {
+        unsigned char c = (unsigned char)s[i];
+        size_t adv = 1;
+        if (c >= 0xF0) adv = 4;
+        else if (c >= 0xE0) adv = 3;
+        else if (c >= 0xC0) adv = 2;
+        if (c < 0x20 || c == 0x7F) { t += ' '; i += 1; continue; }
+        if (i + adv > s.size() || t.size() + adv > maxb) break;
+        t += s.substr(i, adv);
+        i += adv;
+    }
+    return t;
+}
+
+int serve(const std::string& root, const std::string& db_path,
+          int threads, int idle_janitor_sec) {
+    ServeState S;
+    S.root = root;
+    S.db = db_path;
+    S.exe_dir = exe_dir();
+    S.models_dir = S.exe_dir + "/../models";
+    S.threads = threads > 0 ? threads : adaptive_threads();
+
+    int64_t last_activity = (int64_t)std::time(nullptr);
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        if (line.empty()) continue;
+        json req;
+        try { req = json::parse(line); }
+        catch (...) { std::cout << json{{"error", "bad json"}}.dump() << std::endl; continue; }
+
+        // 空闲窗口 janitor：长时间无请求时搭车跑一轮维护（遗忘+边衰减）
+        int64_t now = (int64_t)std::time(nullptr);
+        if (idle_janitor_sec > 0 && now - last_activity > idle_janitor_sec) {
+            // 修复：模型可能尚未加载（首个请求即空闲窗口）——先确保加载再维护
+            if (S.ensure_loaded()) {
+                apply_forgetting(root, db_path, S.tok, S.emb, 0.6, 168.0);
+                apply_decay(db_path, now, 30LL * 86400, 0.9f);
+                S.mark_dirty();
+            }
+        }
+        last_activity = now;
+
+        std::string op = req.value("op", "");
+        json resp;
+        resp["op"] = op;
+        std::string seq = req.value("seq", "");
+        if (!seq.empty()) resp["seq"] = seq; // 请求匹配（daemon 客户端）
+
+        if (op == "ping") {
+            if (!S.ensure_loaded()) resp["error"] = "load failed";
+            else {
+                resp["ok"] = true;
+                resp["threads"] = S.threads;
+                resp["cpu_load"] = cpu_load();
+                resp["gpu"] = gpu_name();
+                resp["provider"] = S.emb.provider;
+                resp["dml_err"] = S.emb.dml_err;
+            }
+        } else if (op == "gpu") {
+            resp["gpu"] = gpu_name();
+            resp["cpu_load"] = cpu_load();
+            resp["threads"] = S.threads;
+        } else if (op == "quota") {
+            auto q = quota_check(root);
+            resp["used"] = q.used;
+            resp["max"] = q.max;
+            resp["over"] = q.over;
+        } else if (op == "setthreads") {
+            int n = req.value("n", -1);
+            if (n >= 1 && n != S.threads) {
+                S.threads = n;
+                S.loaded = false; // 重建 session
+                S.ensure_loaded();
+            }
+            resp["threads"] = S.threads;
+        } else if (op == "query") {
+            if (!S.ensure_loaded()) { resp["error"] = "load failed"; }
+            else {
+                std::string q = req.value("text", "");
+                std::string domain = req.value("domain", "");
+                int k = req.value("k", 5);
+                double ar = req.value("ar", 0.05), ai = req.value("ai", 0.2);
+                double arel = req.value("arel", 1.0), tau = req.value("tau", 168.0);
+                auto qv = S.emb.embed(S.tok.encode(q));
+                // 域过滤
+                std::vector<int> sub;
+                for (size_t i = 0; i < S.idx.size(); i++)
+                    if (domain.empty() || S.idx[i].meta.domain == domain) sub.push_back((int)i);
+                int64_t now_ts = (int64_t)std::time(nullptr);
+                std::vector<std::pair<int, double>> scored;
+                for (int i : sub) {
+                    // recency 真接入：由 last_read 距今小时数计算（修复恒为 1 的失效）
+                    double age_h = (double)(now_ts - S.idx[i].meta.last_read) / 3600.0;
+                    double rec = std::exp(-age_h / tau);
+                    double s = ar * rec + ai * (double)S.idx[i].meta.importance
+                             + arel * cosine(qv, S.idx[i].vec);
+                    scored.push_back({i, s});
+                }
+                std::sort(scored.begin(), scored.end(),
+                          [](auto& x, auto& y) { return x.second > y.second; });
+                // RRF 融合：语义余弦 + BM25 表面匹配（候选 = 2k，供 MMR 重排）
+                std::vector<int> fused_top;
+                {
+                    std::vector<int> rank_cos;
+                    for (auto& s : scored) rank_cos.push_back(s.first);
+                    std::vector<int> rank_bm;
+                    for (auto& [d, s] : S.bm.query(q))
+                        if (domain.empty() || S.idx[d].meta.domain == domain) rank_bm.push_back(d);
+                    fused_top = rrf_fuse(rank_cos, rank_bm,
+                                         (size_t)std::min(2 * k, (int)scored.size()));
+                }
+                // MMR 多样性重排：融合候选 → k 条互不近似重复
+                std::vector<std::vector<float>> vecs;
+                for (auto& r : S.idx) vecs.push_back(r.vec);
+                std::vector<int> final_top = mmr_rerank(qv, vecs, fused_top, k, 0.85);
+                std::unordered_map<int, double> ga;
+                for (auto& s : scored) ga[s.first] = s.second;
+                json matches = json::array();
+                int n_out = (int)final_top.size();
+                for (int d : final_top) {
+                    const auto& r = S.idx[d];
+                    json m;
+                    m["id"] = r.meta.id;
+                    m["domain"] = r.meta.domain;
+                    m["type"] = r.meta.type;
+                    m["importance"] = r.meta.importance;
+                    m["score"] = ga.count(d) ? ga[d] : 0.0;
+                    m["cos"] = cosine(qv, r.vec);
+                    matches.push_back(m);
+                }
+                resp["matches"] = matches;
+                // 连读：PPR（HippoRAG 式个性化 PageRank）替代一跳传播
+                if (n_out > 0) {
+                    std::vector<std::string> ids;
+                    for (auto& r : S.idx) ids.push_back(r.meta.id);
+                    std::vector<std::pair<int, float>> seeds;
+                    double s0 = ga.count(final_top[0]) ? ga[final_top[0]] : 1.0;
+                    for (int d : final_top)
+                        seeds.push_back({d, (float)((ga.count(d) ? ga[d] : 0.0) / s0)});
+                    auto sp = ppr(ids, S.edges, seeds, 0.85, 10, 3);
+                    json assoc = json::array();
+                    for (auto& [ni, a] : sp) {
+                        json m;
+                        m["id"] = ids[ni];
+                        m["act"] = a;
+                        assoc.push_back(m);
+                    }
+                    resp["assoc"] = assoc;
+                }
+            }
+        } else if (op == "write") {
+            if (!S.ensure_loaded()) { resp["error"] = "load failed"; }
+            else {
+                upsert_ltm(root, db_path,
+                           req.value("id", ""), req.value("domain", "global"),
+                           req.value("type", "fact"), req.value("importance", 0.5f),
+                           req.value("ttl", 0LL), req.value("text", ""),
+                           S.tok, S.emb);
+                S.mark_dirty();
+                resp["ok"] = true;
+            }
+        } else if (op == "stm") {
+            std::string text = req.value("text", "");
+            float imp = estimate_importance(text);
+            if (imp < 1.0f) resp["accepted"] = false;
+            else {
+                stm_append(root, req.value("domain", "global"),
+                           req.value("session", "default"), text, imp);
+                resp["accepted"] = true;
+            }
+            resp["imp"] = imp;
+        } else if (op == "consolidate") {
+            if (!S.ensure_loaded()) { resp["error"] = "load failed"; }
+            else {
+                int n = consolidate_stm(root, db_path, req.value("domain", "global"),
+                                        req.value("session", "default"), S.tok, S.emb);
+                S.mark_dirty();
+                resp["made"] = n;
+            }
+        } else if (op == "forget") {
+            if (!S.ensure_loaded()) { resp["error"] = "load failed"; }
+            else {
+                auto st = apply_forgetting(root, db_path, S.tok, S.emb,
+                                           req.value("theta", 0.6), req.value("tau_h", 168.0));
+                S.mark_dirty();
+                resp["compressed"] = st.compressed;
+                resp["archived"] = st.archived;
+                resp["exempt"] = st.exempt;
+            }
+        } else if (op == "revive") {
+            if (!S.ensure_loaded()) { resp["error"] = "load failed"; }
+            else {
+                auto st = revive_check(root, db_path, req.value("text", ""), S.tok, S.emb);
+                S.mark_dirty();
+                resp["revived"] = st.revived;
+                resp["low_hits"] = st.low_hits;
+            }
+        } else if (op == "sweep") {
+            if (!S.ensure_loaded()) { resp["error"] = "load failed"; }
+            else {
+                int n = sweep_temp(root, db_path, S.tok, S.emb);
+                S.mark_dirty();
+                resp["archived"] = n;
+            }
+        } else if (op == "ttlclean") {
+            resp["deleted"] = ttl_janitor(root, req.value("days", 180));
+        } else if (op == "pendexpire") {
+            resp["expired"] = pend_expire(root, req.value("days", 14));
+        } else if (op == "pendadd") {
+            bool ok = pend_add(root, req.value("id", ""), req.value("domain", "global"),
+                               req.value("type", "fact"), req.value("importance", 0.5f),
+                               req.value("text", ""));
+            resp["ok"] = ok;
+        } else if (op == "pendconfirm") {
+            if (!S.ensure_loaded()) { resp["error"] = "load failed"; }
+            else {
+                bool ok = pend_confirm(root, db_path, req.value("id", ""), S.tok, S.emb);
+                S.mark_dirty();
+                resp["ok"] = ok;
+            }
+        } else if (op == "importmd") {
+            if (!S.ensure_loaded()) { resp["error"] = "load failed"; }
+            else {
+                auto st = import_md(root, db_path, req.value("file", ""),
+                                    req.value("domain", "global"),
+                                    req.value("type", "fact"),
+                                    req.value("importance", 0.6f),
+                                    req.value("dryrun", false), S.tok, S.emb);
+                S.mark_dirty();
+                resp["entries"] = st.entries;
+                resp["imported"] = st.imported;
+                resp["merged"] = st.merged;
+                resp["failed"] = st.failed;
+                resp["dryrun"] = st.dryrun;
+            }
+        } else if (op == "cluster") {
+            if (!S.ensure_loaded()) { resp["error"] = "load failed"; }
+            else {
+                int n = apply_clusters(root, db_path, S.tok, S.emb);
+                S.mark_dirty();
+                resp["moved"] = n;
+            }
+        } else if (op == "touch") {
+            bool ok = touch_memory(root, req.value("id", ""));
+            resp["ok"] = ok;
+            S.mark_dirty();
+        } else if (op == "graphstats") {
+            if (!S.ensure_loaded()) { resp["error"] = "load failed"; }
+            else {
+                resp["nodes"] = (int)S.idx.size();
+                resp["edges"] = (int)S.edges.size();
+            }
+        } else if (op == "backfill") {
+            // 事件回填：为尚无轨迹的记忆补一条 created（用记忆真实创建时间）
+            std::vector<StoredEntry> entries;
+            scan_ltm(root, entries);
+            int n = 0;
+            for (auto& e : entries) {
+                if (!has_events(db_path, e.meta.id)) {
+                    event_log_at(db_path, e.meta.id, "created",
+                                 e.meta.domain + "/" + e.meta.type + " (backfill)",
+                                 e.meta.created);
+                    n++;
+                }
+            }
+            resp["backfilled"] = n;
+        } else if (op == "purge_backfill") {
+            Database d;
+            d.open(db_path);
+            d.exec("DELETE FROM events WHERE detail LIKE '%(backfill)%';");
+            resp["deleted"] = d.changes();
+            d.close();
+        } else if (op == "list") {
+            if (!S.ensure_loaded()) { resp["error"] = "load failed"; }
+            else {
+                json arr = json::array();
+                for (size_t i = 0; i < S.idx.size(); i++) {
+                    const auto& r = S.idx[i];
+                    json m;
+                    m["id"] = r.meta.id;
+                    m["domain"] = r.meta.domain;
+                    m["type"] = r.meta.type;
+                    m["cluster"] = r.meta.cluster;
+                    m["importance"] = r.meta.importance;
+                    m["reads"] = r.meta.reads;
+                    m["level"] = r.meta.level;
+                    m["state"] = r.meta.state;
+                    if (i < S.texts.size() && !S.texts[i].empty())
+                        m["text"] = safe_snippet(S.texts[i], 80);
+                    arr.push_back(m);
+                }
+                resp["entries"] = arr;
+            }
+        } else if (op == "history") {
+            // 记忆变更轨迹：mem_id 为空=全量
+            std::vector<MemEvent> evs;
+            load_events(db_path, req.value("id", ""), req.value("limit", 200), evs);
+            json arr = json::array();
+            for (auto& e : evs) {
+                json m;
+                m["ts"] = e.ts;
+                m["id"] = e.id;
+                m["type"] = e.type;
+                m["detail"] = e.detail;
+                arr.push_back(m);
+            }
+            resp["events"] = arr;
+        } else if (op == "shutdown") {
+            resp["ok"] = true;
+            std::cout << resp.dump() << std::endl;
+            break;
+        } else {
+            resp["error"] = "unknown op";
+        }
+        std::cout << resp.dump() << std::endl;
+    }
+    return 0;
+}
+
+}
