@@ -6,9 +6,21 @@ namespace shiguan {
 
 double cosine(const std::vector<float>& a, const std::vector<float>& b) {
     if (a.empty() || b.empty() || a.size() != b.size()) return 0.0;
-    double dot = 0.0;
-    for (size_t i = 0; i < a.size(); i++) dot += (double)a[i] * (double)b[i];
-    return dot; // 两端均已 L2 归一
+    // 竞赛技巧：4 路累加 + float 运算（MSVC 自动向量化为 SSE/AVX），避免 double 转换开销
+    size_t n = a.size();
+    const float* x = a.data();
+    const float* y = b.data();
+    float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        s0 += x[i] * y[i];
+        s1 += x[i + 1] * y[i + 1];
+        s2 += x[i + 2] * y[i + 2];
+        s3 += x[i + 3] * y[i + 3];
+    }
+    float tail = 0.f;
+    for (; i < n; i++) tail += x[i] * y[i];
+    return (double)((s0 + s1) + (s2 + s3) + tail); // 两端均已 L2 归一
 }
 
 std::vector<ScoredMem> score_all(const std::vector<float>& q,
