@@ -87,6 +87,7 @@ export function apply(ctx, rawConfig = {}) {
   let snapshot = ''
   let lastQuery = ''
   let refreshSeq = 0
+  let distillTick = 0
 
   // daemon 长驻 + 看护重启；请求级失败自动回退一次性调用
   const client = new EngineClient({
@@ -183,7 +184,10 @@ export function apply(ctx, rawConfig = {}) {
     if (config.autoRemember && userText) {
       try {
         await callEngine({ op: 'stm', domain: 'auto', session: 'auto', text: userText, force: true }, 15000)
-        await callEngine({ op: 'consolidate', domain: 'auto', session: 'auto' }, 30000)
+        const c = await callEngine({ op: 'consolidate', domain: 'auto', session: 'auto' }, 30000)
+        // 合并产生新 LTM 后顺带蒸馏公约/画像（L3，参考 prime-memory）
+        if (c && (c.made ?? 0) > 0) await callEngine({ op: 'distill' }, 30000)
+        else if (++distillTick % 10 === 0) await callEngine({ op: 'distill' }, 30000)
       } catch { /* 静默：写入失败不影响对话 */ }
     }
   }
