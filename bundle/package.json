@@ -1,0 +1,57 @@
+{
+  "name": "dsh-shiguan-memory",
+  "version": "0.1.1",
+  "type": "module",
+  "description": "Local C++ probabilistic long-term memory for DeepSeek Harness: forgetting-curve compression, semantic clustering, and a memory-trajectory panel — replaces chat-history stuffing with a queryable memory store.",
+  "license": "MIT",
+  "keywords": [
+    "dsh-plugin",
+    "memory",
+    "long-term-memory",
+    "agent-memory",
+    "embedding",
+    "forgetting-curve",
+    "semantic-clustering",
+    "retrieval"
+  ],
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "lib",
+    "engine/shiguan.exe",
+    "scripts",
+    "cordis.patch.yml",
+    "locale",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "postinstall": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup.ps1"
+  },
+  "engines": {
+    "dsh": "^0.2.2-rc.5"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": ["@deepseek-ai/dsh-client-ui-conversation"]
+    },
+    "plugin": {
+      "summary": {
+        "en": "Probabilistic long-term memory with human-like forgetting, semantic clusters and a change-trajectory panel.",
+        "zh": "概率式长期记忆：遗忘曲线压缩、语义聚类、记忆变更轨迹面板。"
+      }
+    }
+  }
+}
