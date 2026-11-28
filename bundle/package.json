@@ -1,6 +1,6 @@
 {
   "name": "dsh-shiguan-memory",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "description": "Local C++ probabilistic long-term memory for DeepSeek Harness: forgetting-curve compression, semantic clustering, and a memory-trajectory panel — replaces chat-history stuffing with a queryable memory store.",
   "license": "MIT",
