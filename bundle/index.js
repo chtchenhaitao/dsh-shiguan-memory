@@ -115,8 +115,10 @@ export function apply(ctx, rawConfig = {}) {
   }
   const apiHandler = async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://localhost')
+    // 兼容多注册前缀：去掉已注册的基路径后按 /api/* 匹配
+    const route = url.pathname.replace(/^\/(shiguan|shiguan-mem|shiguan-api)/, '')
     try {
-      if (req.method === 'GET' && url.pathname === '/shiguan/api/history') {
+      if (req.method === 'GET' && route === '/api/history') {
         const r = await callEngine({
           op: 'history',
           id: url.searchParams.get('id') ?? '',
@@ -125,7 +127,7 @@ export function apply(ctx, rawConfig = {}) {
         if (r && r.error) return sendJson(res, 500, { ok: false, error: r.error })
         return sendJson(res, 200, { ok: true, events: r?.events ?? [] })
       }
-      if (req.method === 'GET' && url.pathname === '/shiguan/api/entries') {
+      if (req.method === 'GET' && route === '/api/entries') {
         const r = await callEngine({ op: 'list' }, 30000)
         if (r && r.error) return sendJson(res, 500, { ok: false, error: r.error })
         return sendJson(res, 200, { ok: true, entries: r?.entries ?? [] })
@@ -136,15 +138,22 @@ export function apply(ctx, rawConfig = {}) {
     }
   }
   let apiDispose = null
+  // 多路径回退：热重装/多代模块可能占用默认前缀，自动换备用路径
+  const API_PATHS = ['/shiguan', '/shiguan-mem', '/shiguan-api']
+  function installApi(webCtx) {
+    for (const p of API_PATHS) {
+      try {
+        apiDispose = webCtx.webServer.register({ kind: 'prefix', path: p, handler: apiHandler })
+        return p
+      } catch { /* 下一个 */ }
+    }
+    return ''
+  }
   try {
     ctx.inject(['webServer'], (webCtx) => {
       // 参考 dsh-memory-evolve：注册必须经 webCtx.effect + webCtx.webServer.register
       webCtx.effect(() => {
-        try {
-          apiDispose = webCtx.webServer.register({ kind: 'prefix', path: '/shiguan', handler: apiHandler })
-        } catch (e) {
-          console.warn('[shiguan-memory] web API 注册失败（前缀冲突或已注册）: ' + e)
-        }
+        installApi(webCtx)
         return () => { try { apiDispose?.() } catch {} }
       })
     })
