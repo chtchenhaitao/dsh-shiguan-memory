@@ -631,6 +631,72 @@ int serve(const std::string& root, const std::string& db_path,
                 resp["categories"] = out;
                 resp["singletons"] = (int)cl.size() - (int)cats.size();
             }
+        } else if (op == "dedupe") {
+            // 记忆库优化：近重复条目合并（union-find 分组，保留高价值条目，其余删除并留痕）
+            // dryrun=true 只报告候选，不修改任何文件。
+            float thr = (float)req.value("threshold", 0.92);
+            bool dryrun = req.value("dryrun", false);
+            if (!S.ensure_loaded()) resp["error"] = "load failed";
+            else {
+                int n = (int)S.idx.size();
+                std::vector<int> parent(n);
+                for (int i = 0; i < n; i++) parent[i] = i;
+                std::function<int(int)> find = [&](int x) {
+                    while (parent[x] != x) { parent[x] = parent[parent[x]]; x = parent[x]; }
+                    return x;
+                };
+                auto unite = [&](int a, int b) {
+                    a = find(a); b = find(b);
+                    if (a != b) parent[a] = b;
+                };
+                // 同域内两两比较（跨域不合并，避免误伤）
+                for (int i = 0; i < n; i++) {
+                    for (int j = i + 1; j < n; j++) {
+                        if (S.idx[i].meta.domain != S.idx[j].meta.domain) continue;
+                        if ((int)find(i) == (int)find(j)) continue;
+                        if (cosine(S.idx[i].vec, S.idx[j].vec) >= thr) unite(i, j);
+                    }
+                }
+                std::map<int, std::vector<int>> groups;
+                for (int i = 0; i < n; i++) groups[find(i)].push_back(i);
+                json cands = json::array();
+                int merged = 0, removed = 0;
+                for (auto& kv : groups) {
+                    if (kv.second.size() < 2) continue;
+                    // 保留：importance + reads 加权最高者
+                    int keep = kv.second[0];
+                    auto score = [&](int i) {
+                        return (double)S.idx[i].meta.importance + 0.01 * S.idx[i].meta.reads;
+                    };
+                    for (int i : kv.second) if (score(i) > score(keep)) keep = i;
+                    for (int i : kv.second) {
+                        if (i == keep) continue;
+                        json c;
+                        c["drop"] = S.idx[i].meta.id;
+                        c["keep"] = S.idx[keep].meta.id;
+                        c["sim"] = cosine(S.idx[i].vec, S.idx[keep].vec);
+                        cands.push_back(c);
+                        if (!dryrun) {
+                            std::error_code ec2;
+                            std::filesystem::remove(S.idx[i].path, ec2);
+                            event_log(db_path, S.idx[i].meta.id, "merged",
+                                      "dedupe into " + S.idx[keep].meta.id
+                                      + " sim=" + std::to_string(c["sim"].get<double>()));
+                            index_remove(db_path, S.idx[i].meta.id);
+                            removed++;
+                        }
+                        merged++;
+                    }
+                }
+                if (!dryrun && removed > 0) {
+                    rebuild_from_disk(root, db_path, S.tok, S.emb);
+                    S.mark_dirty();
+                }
+                resp["pairs"] = merged;
+                resp["removed"] = removed;
+                resp["dryrun"] = dryrun;
+                resp["candidates"] = cands;
+            }
         } else if (op == "export") {
             // 生态互操作：全量导出（JSON Lines，含元数据与事件轨迹），可备份/迁移/同步
             std::string format = req.value("format", "jsonl");
