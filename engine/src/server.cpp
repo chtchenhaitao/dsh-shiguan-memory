@@ -29,6 +29,48 @@ namespace shiguan {
 
 using json = nlohmann::json;
 
+// ---- 容错取值：类型不符回退默认值（防 nlohmann 异常击穿服务主循环） ----
+static std::string sval(const json& j, const char* key, const char* def) {
+    if (!j.is_object() || !j.contains(key)) return def;
+    const json& v = j[key];
+    if (v.is_string()) return v.get<std::string>();
+    if (v.is_boolean()) return v.get<bool>() ? "true" : "false";
+    if (v.is_number_integer()) return std::to_string(v.get<int64_t>());
+    if (v.is_number_float()) return std::to_string(v.get<double>());
+    return def;
+}
+static int ival(const json& j, const char* key, int def) {
+    if (!j.is_object() || !j.contains(key)) return def;
+    const json& v = j[key];
+    if (v.is_number_integer()) return (int)v.get<int64_t>();
+    if (v.is_number_float()) return (int)v.get<double>();
+    if (v.is_string()) { try { return std::stoi(v.get<std::string>()); } catch (...) { return def; } }
+    return def;
+}
+static double dval(const json& j, const char* key, double def) {
+    if (!j.is_object() || !j.contains(key)) return def;
+    const json& v = j[key];
+    if (v.is_number()) return v.get<double>();
+    if (v.is_string()) { try { return std::stod(v.get<std::string>()); } catch (...) { return def; } }
+    return def;
+}
+static float fval(const json& j, const char* key, float def) { return (float)dval(j, key, (double)def); }
+static bool bval(const json& j, const char* key, bool def) {
+    if (!j.is_object() || !j.contains(key)) return def;
+    const json& v = j[key];
+    if (v.is_boolean()) return v.get<bool>();
+    if (v.is_number()) return v.get<double>() != 0.0;
+    if (v.is_string()) { auto s = v.get<std::string>(); return s == "true" || s == "1"; }
+    return def;
+}
+static int64_t llval(const json& j, const char* key, int64_t def) {
+    if (!j.is_object() || !j.contains(key)) return def;
+    const json& v = j[key];
+    if (v.is_number_integer()) return v.get<int64_t>();
+    if (v.is_string()) { try { return std::stoll(v.get<std::string>()); } catch (...) { return def; } }
+    return def;
+}
+
 struct ServeState {
     std::string root, db;
     std::string exe_dir, models_dir;
@@ -112,7 +154,7 @@ int serve(const std::string& root, const std::string& db_path,
         if (line.empty()) continue;
         json req;
         try { req = json::parse(line); }
-        catch (...) { std::cout << json{{"error", "bad json"}}.dump() << std::endl; continue; }
+        catch (...) { std::cout << json{{"error", "bad json"}}.dump(-1, ' ', false, json::error_handler_t::replace) << std::endl; continue; }
 
         // 空闲窗口 janitor：长时间无请求时搭车跑一轮维护（遗忘+边衰减）
         int64_t now = (int64_t)std::time(nullptr);
@@ -126,10 +168,10 @@ int serve(const std::string& root, const std::string& db_path,
         }
         last_activity = now;
 
-        std::string op = req.value("op", "");
+        std::string op = sval(req, "op", "");
         json resp;
         resp["op"] = op;
-        std::string seq = req.value("seq", "");
+        std::string seq = sval(req, "seq", "");
         if (!seq.empty()) resp["seq"] = seq; // 请求匹配（daemon 客户端）
 
         if (op == "ping") {
@@ -152,7 +194,7 @@ int serve(const std::string& root, const std::string& db_path,
             resp["max"] = q.max;
             resp["over"] = q.over;
         } else if (op == "setthreads") {
-            int n = req.value("n", -1);
+            int n = ival(req, "n", -1);
             if (n >= 1 && n != S.threads) {
                 S.threads = n;
                 S.loaded = false; // 重建 session
@@ -162,11 +204,13 @@ int serve(const std::string& root, const std::string& db_path,
         } else if (op == "query") {
             if (!S.ensure_loaded()) { resp["error"] = "load failed"; }
             else {
-                std::string q = req.value("text", "");
-                std::string domain = req.value("domain", "");
-                int k = req.value("k", 5);
-                double ar = req.value("ar", 0.05), ai = req.value("ai", 0.2);
-                double arel = req.value("arel", 1.0), tau = req.value("tau", 168.0);
+                std::string q = sval(req, "text", "");
+                std::string domain = sval(req, "domain", "");
+                int k = ival(req, "k", 5);
+                if (k < 1) k = 1;
+                if (k > 200) k = 200; // 参数钳制：防负值/超大值
+                double ar = dval(req, "ar", 0.05), ai = dval(req, "ai", 0.2);
+                double arel = dval(req, "arel", 1.0), tau = dval(req, "tau", 168.0);
                 // 查询向量缓存（同一文本重复检索跳过 ONNX 推理）
                 static thread_local std::vector<std::pair<std::string, std::vector<float>>> qcache;
                 std::vector<float> qv;
@@ -262,18 +306,18 @@ int serve(const std::string& root, const std::string& db_path,
         } else if (op == "write") {
             if (!S.ensure_loaded()) { resp["error"] = "load failed"; }
             else {
-                std::string wtext = req.value("text", "");
+                std::string wtext = sval(req, "text", "");
                 size_t p0 = wtext.find_first_not_of(" \t\r\n");
-                float wimp = (float)req.value("importance", 0.5);
+                float wimp = (float)dval(req, "importance", 0.5);
                 if (p0 == std::string::npos) resp["error"] = "empty text";   // 拒绝空正文
                 else if (wtext.size() > 20000) resp["error"] = "text too long"; // 保护：单条上限 20KB
                 else {
                     if (wimp < 0) wimp = 0;                                   // 钳制重要性到 [0,1]
                     if (wimp > 1) wimp = 1;
                     int r = upsert_ltm(root, db_path,
-                                       req.value("id", ""), req.value("domain", "global"),
-                                       req.value("type", "fact"), wimp,
-                                       req.value("ttl", 0LL), wtext,
+                                       sval(req, "id", ""), sval(req, "domain", "global"),
+                                       sval(req, "type", "fact"), wimp,
+                                       llval(req, "ttl", 0LL), wtext,
                                        S.tok, S.emb);
                     S.mark_dirty();
                     resp["result"] = r; // 1=新建 2=合并 3=同id跳过
@@ -281,23 +325,23 @@ int serve(const std::string& root, const std::string& db_path,
                 }
             }
         } else if (op == "stm") {
-            std::string text = req.value("text", "");
+            std::string text = sval(req, "text", "");
             float imp = estimate_importance(text);
             // force：自动记忆链路用——用户消息即使低分也入队（寒暄仍拒绝）
-            bool force = req.value("force", false);
+            bool force = bval(req, "force", false);
             bool accepted = imp >= 1.0f || (force && imp > -1.0f);
             if (!accepted) resp["accepted"] = false;
             else {
-                bool ok = stm_append(root, req.value("domain", "global"),
-                                      req.value("session", "default"), text, imp);
+                bool ok = stm_append(root, sval(req, "domain", "global"),
+                                      sval(req, "session", "default"), text, imp);
                 resp["accepted"] = ok;
             }
             resp["imp"] = imp;
         } else if (op == "consolidate") {
             if (!S.ensure_loaded()) { resp["error"] = "load failed"; }
             else {
-                int n = consolidate_stm(root, db_path, req.value("domain", "global"),
-                                        req.value("session", "default"), S.tok, S.emb);
+                int n = consolidate_stm(root, db_path, sval(req, "domain", "global"),
+                                        sval(req, "session", "default"), S.tok, S.emb);
                 S.mark_dirty();
                 resp["made"] = n;
             }
@@ -305,7 +349,7 @@ int serve(const std::string& root, const std::string& db_path,
             if (!S.ensure_loaded()) { resp["error"] = "load failed"; }
             else {
                 auto st = apply_forgetting(root, db_path, S.tok, S.emb,
-                                           req.value("theta", 0.6), req.value("tau_h", 168.0));
+                                           dval(req, "theta", 0.6), dval(req, "tau_h", 168.0));
                 S.mark_dirty();
                 resp["compressed"] = st.compressed;
                 resp["archived"] = st.archived;
@@ -314,7 +358,7 @@ int serve(const std::string& root, const std::string& db_path,
         } else if (op == "revive") {
             if (!S.ensure_loaded()) { resp["error"] = "load failed"; }
             else {
-                auto st = revive_check(root, db_path, req.value("text", ""), S.tok, S.emb);
+                auto st = revive_check(root, db_path, sval(req, "text", ""), S.tok, S.emb);
                 S.mark_dirty();
                 resp["revived"] = st.revived;
                 resp["low_hits"] = st.low_hits;
@@ -327,36 +371,36 @@ int serve(const std::string& root, const std::string& db_path,
                 resp["archived"] = n;
             }
         } else if (op == "ttlclean") {
-            resp["deleted"] = ttl_janitor(root, req.value("days", 180));
+            resp["deleted"] = ttl_janitor(root, ival(req, "days", 180));
         } else if (op == "pendexpire") {
-            resp["expired"] = pend_expire(root, req.value("days", 14));
+            resp["expired"] = pend_expire(root, ival(req, "days", 14));
         } else if (op == "pendadd") {
-            std::string ptext = req.value("text", "");
+            std::string ptext = sval(req, "text", "");
             size_t p0 = ptext.find_first_not_of(" \t\r\n");
-            float pimp = (float)req.value("importance", 0.5);
+            float pimp = (float)dval(req, "importance", 0.5);
             if (p0 == std::string::npos) resp["error"] = "empty text";
             else {
                 if (pimp < 0) pimp = 0;
                 if (pimp > 1) pimp = 1;
-                bool ok = pend_add(root, req.value("id", ""), req.value("domain", "global"),
-                                   req.value("type", "fact"), pimp, ptext);
+                bool ok = pend_add(root, sval(req, "id", ""), sval(req, "domain", "global"),
+                                   sval(req, "type", "fact"), pimp, ptext);
                 resp["ok"] = ok;
             }
         } else if (op == "pendconfirm") {
             if (!S.ensure_loaded()) { resp["error"] = "load failed"; }
             else {
-                bool ok = pend_confirm(root, db_path, req.value("id", ""), S.tok, S.emb);
+                bool ok = pend_confirm(root, db_path, sval(req, "id", ""), S.tok, S.emb);
                 S.mark_dirty();
                 resp["ok"] = ok;
             }
         } else if (op == "importmd") {
             if (!S.ensure_loaded()) { resp["error"] = "load failed"; }
             else {
-                auto st = import_md(root, db_path, req.value("file", ""),
-                                    req.value("domain", "global"),
-                                    req.value("type", "fact"),
-                                    req.value("importance", 0.6f),
-                                    req.value("dryrun", false), S.tok, S.emb);
+                auto st = import_md(root, db_path, sval(req, "file", ""),
+                                    sval(req, "domain", "global"),
+                                    sval(req, "type", "fact"),
+                                    fval(req, "importance", 0.6f),
+                                    bval(req, "dryrun", false), S.tok, S.emb);
                 S.mark_dirty();
                 resp["entries"] = st.entries;
                 resp["imported"] = st.imported;
@@ -372,7 +416,7 @@ int serve(const std::string& root, const std::string& db_path,
                 resp["moved"] = n;
             }
         } else if (op == "touch") {
-            bool ok = touch_memory(root, req.value("id", ""));
+            bool ok = touch_memory(root, sval(req, "id", ""));
             resp["ok"] = ok;
             S.mark_dirty();
         } else if (op == "graphstats") {
@@ -480,7 +524,7 @@ int serve(const std::string& root, const std::string& db_path,
             d.close();
         } else if (op == "get") {
             // 读取单条记忆全文与元数据（面板编辑/审计用）
-            std::string id = req.value("id", "");
+            std::string id = sval(req, "id", "");
             if (id.empty()) resp["error"] = "id required";
             else if (!S.ensure_loaded()) resp["error"] = "load failed";
             else {
@@ -505,8 +549,8 @@ int serve(const std::string& root, const std::string& db_path,
             }
         } else if (op == "correct") {
             // 手动修正记忆正文（可审计：事件 corrected）
-            std::string id = req.value("id", "");
-            std::string text = req.value("text", "");
+            std::string id = sval(req, "id", "");
+            std::string text = sval(req, "text", "");
             if (id.empty() || text.empty()) resp["error"] = "id/text required";
             else if (!S.ensure_loaded()) resp["error"] = "load failed";
             else {
@@ -532,7 +576,7 @@ int serve(const std::string& root, const std::string& db_path,
             }
         } else if (op == "delete") {
             // 手动删除记忆（可审计：事件 deleted；文件与索引同步移除）
-            std::string id = req.value("id", "");
+            std::string id = sval(req, "id", "");
             if (id.empty()) resp["error"] = "id required";
             else if (!S.ensure_loaded()) resp["error"] = "load failed";
             else {
@@ -551,8 +595,8 @@ int serve(const std::string& root, const std::string& db_path,
             }
         } else if (op == "pin") {
             // 手动调整重要性（干预概率检索的权重；可审计：事件 pinned）
-            std::string id = req.value("id", "");
-            float importance = (float)req.value("importance", 0.9);
+            std::string id = sval(req, "id", "");
+            float importance = (float)dval(req, "importance", 0.9);
             if (importance < 0) importance = 0;
             if (importance > 1) importance = 1;
             if (id.empty()) resp["error"] = "id required";
@@ -634,8 +678,8 @@ int serve(const std::string& root, const std::string& db_path,
         } else if (op == "dedupe") {
             // 记忆库优化：近重复条目合并（union-find 分组，保留高价值条目，其余删除并留痕）
             // dryrun=true 只报告候选，不修改任何文件。
-            float thr = (float)req.value("threshold", 0.92);
-            bool dryrun = req.value("dryrun", false);
+            float thr = (float)dval(req, "threshold", 0.92);
+            bool dryrun = bval(req, "dryrun", false);
             if (!S.ensure_loaded()) resp["error"] = "load failed";
             else {
                 int n = (int)S.idx.size();
@@ -699,8 +743,8 @@ int serve(const std::string& root, const std::string& db_path,
             }
         } else if (op == "export") {
             // 生态互操作：全量导出（JSON Lines，含元数据与事件轨迹），可备份/迁移/同步
-            std::string format = req.value("format", "jsonl");
-            std::string out = req.value("out", "");
+            std::string format = sval(req, "format", "jsonl");
+            std::string out = sval(req, "out", "");
             if (out.empty()) {
                 std::error_code ec;
                 std::filesystem::create_directories(root + "/exports", ec);
@@ -747,7 +791,7 @@ int serve(const std::string& root, const std::string& db_path,
             }
         } else if (op == "importjson") {
             // 从导出 JSONL 导入（按 id 幂等；已存在则跳过，内容不同走 supersede 合并）
-            std::string in = req.value("file", "");
+            std::string in = sval(req, "file", "");
             if (in.empty()) resp["error"] = "file required";
             else if (!S.ensure_loaded()) resp["error"] = "load failed";
             else {
@@ -814,7 +858,7 @@ int serve(const std::string& root, const std::string& db_path,
         } else if (op == "history") {
             // 记忆变更轨迹：mem_id 为空=全量
             std::vector<MemEvent> evs;
-            load_events(db_path, req.value("id", ""), req.value("limit", 200), evs);
+            load_events(db_path, sval(req, "id", ""), ival(req, "limit", 200), evs);
             json arr = json::array();
             for (auto& e : evs) {
                 json m;
@@ -827,12 +871,12 @@ int serve(const std::string& root, const std::string& db_path,
             resp["events"] = arr;
         } else if (op == "shutdown") {
             resp["ok"] = true;
-            std::cout << resp.dump() << std::endl;
+            std::cout << resp.dump(-1, ' ', false, json::error_handler_t::replace) << std::endl;
             break;
         } else {
             resp["error"] = "unknown op";
         }
-        std::cout << resp.dump() << std::endl;
+        std::cout << resp.dump(-1, ' ', false, json::error_handler_t::replace) << std::endl;
     }
     return 0;
 }
