@@ -1,0 +1,7 @@
+dist/
+node_modules/
+*.tgz
+engine/third_party/
+bundle/engine/
+bundle/models/
+.data/
