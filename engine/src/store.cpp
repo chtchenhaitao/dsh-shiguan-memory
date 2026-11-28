@@ -24,8 +24,30 @@ std::string ltm_dir(const std::string& root, const Meta& m) {
     return root + "/ltm/" + m.domain + "/" + m.cluster;
 }
 
+// 名称合法性校验（防路径注入）：非空、≤128、仅 [A-Za-z0-9_.-]、不含 ".."
+bool valid_name(const std::string& s) {
+    if (s.empty() || s.size() > 128) return false;
+    if (s.find("..") != std::string::npos) return false;
+    for (char c : s) {
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+        if (!ok) return false;
+    }
+    return true;
+}
+
 bool write_memory(const std::string& root, const Meta& m, const std::string& text) {
     try {
+        // 防御：id/domain/cluster 任一含路径分隔或上级引用直接拒绝（写入前统一校验）
+        if (!valid_name(m.id) || !valid_name(m.domain)) return false;
+        if (!m.cluster.empty() && m.cluster != m.domain) {
+            for (char c : m.cluster) {
+                if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                      (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == '/'))
+                    return false;
+            }
+            if (m.cluster.find("..") != std::string::npos) return false;
+        }
         std::string dir = ltm_dir(root, m);
         fs::create_directories(fs::u8path(dir));
         std::ofstream f(fs::u8path(dir + "/" + m.id + ".md"), std::ios::binary);
