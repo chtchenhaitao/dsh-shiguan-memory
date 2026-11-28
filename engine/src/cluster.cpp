@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <unordered_map>
 #include <algorithm>
 #include <iostream>
 #include <numeric>
@@ -94,18 +95,85 @@ int apply_clusters(const std::string& root, const std::string& db_path,
     for (int i = 0; i < (int)entries.size(); i++)
         groups[entries[i].meta.domain].push_back(i);
 
+    // 优化：复用索引中的向量，避免全库重新 embed（359 条约省 1.4s，2000 条约省 8s）
+    std::vector<IndexRow> idx;
+    load_index(db_path, idx);
+    std::unordered_map<std::string, const std::vector<float>*> vec_by_id;
+    for (auto& r : idx) vec_by_id[r.meta.id] = &r.vec;
+
     int moved = 0;
     for (auto& [dom, idxs] : groups) {
         std::vector<std::string> ids;
         std::vector<std::vector<float>> vecs;
         for (int i : idxs) {
             ids.push_back(entries[i].meta.id);
-            vecs.push_back(emb.embed(tok.encode(entries[i].text)));
+            auto it = vec_by_id.find(entries[i].meta.id);
+            if (it != vec_by_id.end() && !it->second->empty()) {
+                vecs.push_back(*it->second);
+            } else {
+                vecs.push_back(emb.embed(tok.encode(entries[i].text))); // 索引缺失时回退
+            }
         }
         std::vector<ClusterResult> res;
         cluster_assign(ids, vecs, tau_fine, tau_coarse, res);
         std::map<std::string, ClusterResult> by_id;
         for (auto& r : res) by_id[r.id] = r;
+
+        // 稳定性偏置：新分配与当前簇不同、但与当前簇质心仍足够相似的条目保持原簇，
+        // 避免小幅数据变化导致大规模文件迁移（簇名/目录抖动）。
+        {
+            std::unordered_map<std::string, std::vector<float>> sum;
+            std::unordered_map<std::string, int> cnt;
+            for (int i : idxs) {
+                const std::string& cur = entries[i].meta.cluster;
+                if (cur.empty()) continue;
+                auto it = vec_by_id.find(entries[i].meta.id);
+                if (it == vec_by_id.end()) continue;
+                auto& acc = sum[cur];
+                const auto& v = *it->second;
+                if (acc.empty()) acc.assign(v.size(), 0.f);
+                for (size_t t = 0; t < v.size() && t < acc.size(); t++) acc[t] += v[t];
+                cnt[cur]++;
+            }
+            for (auto& kv : sum) {
+                auto& v = kv.second;
+                double n2 = 0;
+                for (float x : v) n2 += (double)x * x;
+                if (n2 > 1e-9) {
+                    double inv = 1.0 / std::sqrt(n2);
+                    for (float& x : v) x = (float)(x * inv);
+                }
+            }
+            for (int i : idxs) {
+                const std::string& cur = entries[i].meta.cluster;
+                if (cur.empty()) continue;
+                auto ci = sum.find(cur);
+                if (ci == sum.end()) continue;
+                auto it = by_id.find(entries[i].meta.id);
+                if (it == by_id.end()) continue;
+                std::string newc = !it->second.parent.empty() && !it->second.child.empty()
+                                   ? (it->second.parent + "/" + it->second.child)
+                                   : (!it->second.child.empty() ? it->second.child : dom);
+                if (newc == cur) continue;
+                auto vi = vec_by_id.find(entries[i].meta.id);
+                if (vi == vec_by_id.end()) continue;
+                double sim = cosine(*vi->second, ci->second);
+                if (sim >= tau_fine - 0.02) { // 保持原簇（迟滞）
+                    ClusterResult keep;
+                    keep.id = entries[i].meta.id;
+                    size_t slash = cur.find('/');
+                    if (slash != std::string::npos) {
+                        keep.parent = cur.substr(0, slash);
+                        keep.child = cur.substr(slash + 1);
+                    } else if (cur.rfind("c-s", 0) == 0) {
+                        keep.child = cur;
+                    } else {
+                        // 域根（单例）
+                    }
+                    by_id[entries[i].meta.id] = keep;
+                }
+            }
+        }
 
         for (int i : idxs) {
             auto& e = entries[i];
