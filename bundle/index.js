@@ -132,6 +132,59 @@ export function apply(ctx, rawConfig = {}) {
         if (r && r.error) return sendJson(res, 500, { ok: false, error: r.error })
         return sendJson(res, 200, { ok: true, entries: r?.entries ?? [] })
       }
+      // 修正 / 删除 / 置顶（可审计操作）：面板与工具共用
+      const readBody = () => new Promise((resolve) => {
+        let b = ''
+        req.on('data', (c) => { b += c })
+        req.on('end', () => { try { resolve(JSON.parse(b || '{}')) } catch { resolve({}) } })
+      })
+      if (req.method === 'GET' && route === '/api/get') {
+        const r = await callEngine({ op: 'get', id: url.searchParams.get('id') ?? '' }, 30000)
+        if (r && r.error) return sendJson(res, 500, { ok: false, error: r.error })
+        return sendJson(res, 200, { ok: true, entry: r })
+      }
+      if (req.method === 'GET' && route === '/api/export') {
+        const format = url.searchParams.get('format') === 'md' ? 'md' : 'jsonl'
+        const r = await callEngine({ op: 'export', format }, 120000)
+        if (r && r.error) return sendJson(res, 500, { ok: false, error: r.error })
+        try {
+          const data = Buffer.from(await import('node:fs').then((m) => m.promises.readFile(r.path)))
+          res.writeHead(200, {
+            'content-type': format === 'md' ? 'text/markdown; charset=utf-8' : 'application/jsonl; charset=utf-8',
+            'content-length': data.length,
+            'content-disposition': `attachment; filename="shiguan-memory-export.${format === 'md' ? 'md' : 'jsonl'}"`,
+            'cache-control': 'no-store',
+          })
+          res.end(data)
+        } catch (e) {
+          return sendJson(res, 500, { ok: false, error: String(e) })
+        }
+        return
+      }
+      if (req.method === 'POST' && route === '/api/importjson') {
+        const b = await readBody()
+        const r = await callEngine({ op: 'importjson', file: String(b.file ?? '') }, 300000)
+        if (r && r.error) return sendJson(res, 500, { ok: false, error: r.error })
+        return sendJson(res, 200, r)
+      }
+      if (req.method === 'POST' && route === '/api/correct') {
+        const b = await readBody()
+        const r = await callEngine({ op: 'correct', id: String(b.id ?? ''), text: String(b.text ?? '') }, 60000)
+        if (r && r.error) return sendJson(res, 500, { ok: false, error: r.error })
+        return sendJson(res, 200, { ok: true })
+      }
+      if (req.method === 'POST' && route === '/api/delete') {
+        const b = await readBody()
+        const r = await callEngine({ op: 'delete', id: String(b.id ?? '') }, 60000)
+        if (r && r.error) return sendJson(res, 500, { ok: false, error: r.error })
+        return sendJson(res, 200, { ok: true })
+      }
+      if (req.method === 'POST' && route === '/api/pin') {
+        const b = await readBody()
+        const r = await callEngine({ op: 'pin', id: String(b.id ?? ''), importance: Number(b.importance ?? 0.9) }, 60000)
+        if (r && r.error) return sendJson(res, 500, { ok: false, error: r.error })
+        return sendJson(res, 200, { ok: true, importance: r.importance })
+      }
       sendJson(res, 404, { ok: false, error: 'not found' })
     } catch (e) {
       sendJson(res, 500, { ok: false, error: String(e) })
@@ -433,6 +486,96 @@ export function apply(ctx, rawConfig = {}) {
         }
       },
     }), 'shiguan-memory: mem_history tool')
+
+    // mem_correct：手动修正记忆正文（可审计）
+    ctx.effect(() => ctx.tools.register({
+      name: 'mem_correct',
+      get description() {
+        return '手动修正一条已存记忆的正文（修正动作记入记忆轨迹，可审计）。修正后即刻重建索引生效'
+      },
+      parameters: {
+        type: 'object',
+        properties: {
+          id: { type: 'string', description: '要修正的记忆 id（可用 mem_read 或轨迹面板查到）' },
+          text: { type: 'string', description: '修正后的完整正文' },
+        },
+        required: ['id', 'text'],
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: { ok: { type: 'boolean' }, message: { type: 'string' } },
+          required: ['ok', 'message'],
+        },
+        render: (_args, value) => [{ type: 'text', text: value.message ?? '' }],
+      },
+      async execute(args) {
+        const r = await callEngine({ op: 'correct', id: String(args.id), text: String(args.text) }, 60000)
+        if (r && r.error) return { ok: false, message: '修正失败: ' + r.error }
+        return { ok: true, message: '已修正记忆 ' + (r.corrected ?? args.id) }
+      },
+    }), 'shiguan-memory: mem_correct tool')
+
+    // mem_delete：删除记忆（可审计）
+    ctx.effect(() => ctx.tools.register({
+      name: 'mem_delete',
+      get description() {
+        return '删除一条记忆（物理删除记忆文件并重建索引；删除动作记入轨迹）'
+      },
+      parameters: {
+        type: 'object',
+        properties: { id: { type: 'string', description: '要删除的记忆 id' } },
+        required: ['id'],
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: { ok: { type: 'boolean' }, message: { type: 'string' } },
+          required: ['ok', 'message'],
+        },
+        render: (_args, value) => [{ type: 'text', text: value.message ?? '' }],
+      },
+      async execute(args) {
+        const r = await callEngine({ op: 'delete', id: String(args.id) }, 60000)
+        if (r && r.error) return { ok: false, message: '删除失败: ' + r.error }
+        return { ok: true, message: '已删除记忆 ' + (r.deleted ?? args.id) }
+      },
+    }), 'shiguan-memory: mem_delete tool')
+
+    // mem_export：导出全部记忆（生态互操作/备份，Markdown 或 JSONL）
+    ctx.effect(() => ctx.tools.register({
+      name: 'mem_export',
+      get description() {
+        return '把全部记忆导出为 Markdown 或 JSONL 文件（含元数据与正文，可用于备份、迁移或与其他记忆工具协同）'
+      },
+      parameters: {
+        type: 'object',
+        properties: {
+          format: {
+            type: 'string',
+            enum: ['md', 'jsonl'],
+            description: '导出格式：md=人读 Markdown；jsonl=全量 JSON（可用引擎 importjson 再导入）',
+          },
+        },
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: { ok: { type: 'boolean' }, message: { type: 'string' } },
+          required: ['ok', 'message'],
+        },
+        render: (_args, value) => [{ type: 'text', text: value.message ?? '' }],
+      },
+      async execute(args) {
+        const format = args.format === 'md' ? 'md' : 'jsonl'
+        const r = await callEngine({ op: 'export', format }, 120000)
+        if (r && r.error) return { ok: false, message: '导出失败: ' + r.error }
+        return { ok: true, message: `已导出 ${r.exported} 条记忆（${r.format}）到 ${r.path}` }
+      },
+    }), 'shiguan-memory: mem_export tool')
 
     // mem_stats：引擎状态
     ctx.effect(() => ctx.tools.register({
