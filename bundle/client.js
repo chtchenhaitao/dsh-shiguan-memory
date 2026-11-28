@@ -96,6 +96,21 @@ window.__ModuleLoader__.load({
       h('div', { style: { fontSize: 12, color: 'var(--dsw-alias-text-tertiary)', marginTop: 2 } }, label))
     }
 
+    const API_BASES = ['/shiguan', '/shiguan-mem', '/shiguan-api']
+    let apiBase = null
+    async function apiGet(path) {
+      const bases = apiBase ? [apiBase, ...API_BASES] : API_BASES
+      let lastErr = null
+      for (const b of bases) {
+        try {
+          const r = await fetch(b + path)
+          if (r.ok) { apiBase = b; return await r.json() }
+          if (r.status === 500) { apiBase = b; const j = await r.json(); throw new Error(j.error || 'engine error') }
+        } catch (e) { lastErr = e }
+      }
+      throw new Error('记忆轨迹 API 不可达（已尝试 ' + API_BASES.join(' / ') + '）' + (lastErr ? ': ' + lastErr.message : ''))
+    }
+
     function TrajectoryView() {
       const [data, setData] = React.useState(null)
       const [error, setError] = React.useState('')
@@ -106,8 +121,8 @@ window.__ModuleLoader__.load({
 
       const load = React.useCallback(() => {
         Promise.all([
-          fetch('/shiguan/api/history?limit=3000').then((r) => r.json()),
-          fetch('/shiguan/api/entries').then((r) => r.json()),
+          apiGet('/api/history?limit=3000'),
+          apiGet('/api/entries'),
         ]).then(([hres, eres]) => {
           if (!hres.ok) throw new Error(hres.error || 'history failed')
           setData({ events: hres.events || [], entries: eres.entries || [] })
