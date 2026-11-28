@@ -96,14 +96,57 @@ static bool parse_meta(std::istream& in, Meta& m, std::string& text) {
     std::stringstream body;
     while (std::getline(in, line)) body << line << "\n";
     text = body.str();
-    // 归一化：去正文首尾空白（历史迁移产生的 \n\n\n/空格前缀会让面板文本框"看起来是空的"）
+    // 清洗历史遗留的 supersede 注释（旧实现把 <!-- old: ... --> 追加进正文）
+    for (;;) {
+        size_t s = text.find("<!-- old:");
+        if (s == std::string::npos) break;
+        size_t e = text.find("-->", s);
+        if (e == std::string::npos) { text.erase(s); break; }
+        text.erase(s, e + 3 - s);
+    }
+    // 行级再清：整行 HTML 注释 / 孤立 "-->"
     {
-        size_t b = text.find_first_not_of(" \t\r\n");
-        if (b == std::string::npos) text.clear();
-        else {
-            size_t e = text.find_last_not_of(" \t\r\n");
-            text = text.substr(b, e - b + 1);
+        std::string out;
+        out.reserve(text.size());
+        size_t i = 0;
+        while (i < text.size()) {
+            size_t j = text.find('\n', i);
+            std::string ln = text.substr(i, (j == std::string::npos ? text.size() : j) - i);
+            size_t p = ln.find_first_not_of(" \t\r");
+            std::string t = (p == std::string::npos) ? "" : ln.substr(p);
+            bool drop = (t == "-->" || t.rfind("<!--", 0) == 0);
+            if (!drop) {
+                out += ln;
+                if (j != std::string::npos) out += '\n';
+            }
+            if (j == std::string::npos) break;
+            i = j + 1;
         }
+        text.swap(out);
+    }
+    // 归一化：去首尾空白 + 压缩多余空格/空行（提升面板可读性）
+    {
+        std::string norm;
+        norm.reserve(text.size());
+        for (size_t i = 0; i < text.size(); i++) {
+            char c = text[i];
+            if (c == ' ' || c == '\t') {
+                if (!norm.empty() && norm.back() != ' ' && norm.back() != '\n') norm += ' ';
+            } else if (c == '\n') {
+                size_t nls = 0;
+                while (!norm.empty() && norm.back() == '\n') { norm.pop_back(); nls++; }
+                if (!norm.empty()) norm += (nls >= 1 ? "\n\n" : "\n");
+            } else {
+                norm += c;
+            }
+        }
+        size_t b = norm.find_first_not_of(" \t\r\n");
+        if (b == std::string::npos) norm.clear();
+        else {
+            size_t e = norm.find_last_not_of(" \t\r\n");
+            norm = norm.substr(b, e - b + 1);
+        }
+        text.swap(norm);
     }
     return !m.id.empty();
 }
