@@ -35,6 +35,7 @@ function resolveConfig(raw = {}) {
     injectTools: raw.injectTools !== false,
     snapshotK: raw.snapshotK ?? 6,
     snapshotBudget: raw.snapshotBudget ?? 1200,
+    snapshotMode: raw.snapshotMode === 'full' ? 'full' : 'index', // index=渐进式披露（目录骨架）
     autoRemember: raw.autoRemember !== false,
     oldPluginHintPath: raw.oldPluginHintPath ?? '',
   }
@@ -219,6 +220,39 @@ export function apply(ctx, rawConfig = {}) {
 
   async function refreshSnapshot(userText) {
     const seq = ++refreshSeq
+    if (config.snapshotMode === 'index') {
+      // 渐进式披露（参考 dsh-engramory）：只注入记忆目录骨架，细节靠 mem_read 按需展开
+      const [idx, rel] = await Promise.all([
+        callEngine({ op: 'index' }, 20000).catch(() => null),
+        callEngine({ op: 'query', text: userText || '', k: Math.max(2, Math.min(4, config.snapshotK)) }, 20000).catch(() => null),
+      ])
+      if (seq !== refreshSeq) return
+      if (!idx || idx.error) { snapshot = ''; return }
+      const lines = []
+      lines.push(`【记忆索引】共 ${idx.total ?? 0} 条长期记忆（下面是目录骨架；需要细节用 mem_read 检索展开，不要凭印象猜）`)
+      const doms = Object.entries(idx.domains || {}).map(([k, v]) => `${k} ${v}`).join(' / ')
+      const types = Object.entries(idx.types || {}).map(([k, v]) => `${k} ${v}`).join(' / ')
+      if (doms) lines.push('域: ' + doms)
+      if (types) lines.push('类型: ' + types)
+      const cats = Array.isArray(idx.categories) ? idx.categories.slice(0, 8) : []
+      if (cats.length > 0) {
+        lines.push('类别:')
+        for (const c of cats) lines.push(`- ${c.title || c.key}（${c.n} 条，${c.domain || ''}）`)
+      }
+      if (rel && Array.isArray(rel.matches) && rel.matches.length > 0) {
+        lines.push('与本轮相关: ' + rel.matches.slice(0, 4).map((m) => m.id).join(', '))
+      }
+      let budget = config.snapshotBudget
+      const out = []
+      for (const ln of lines) {
+        if (ln.length > budget) break
+        budget -= ln.length + 1
+        out.push(ln)
+      }
+      snapshot = out.join('\n')
+      return
+    }
+    // full 模式（旧行为）：注入相关记忆全文
     const r = await callEngine({ op: 'query', text: userText || '', k: config.snapshotK })
     if (seq !== refreshSeq) return
     if (r && Array.isArray(r.matches) && r.matches.length > 0) {
@@ -576,6 +610,40 @@ export function apply(ctx, rawConfig = {}) {
         return { ok: true, message: `已导出 ${r.exported} 条记忆（${r.format}）到 ${r.path}` }
       },
     }), 'shiguan-memory: mem_export tool')
+
+    // mem_index：记忆目录索引（渐进式披露的浏览入口）
+    ctx.effect(() => ctx.tools.register({
+      name: 'mem_index',
+      get description() {
+        return '查看记忆目录索引（渐进式披露）：记忆总数、域/类型分布、类别骨架。只返回目录不发正文，细节再用 mem_read 展开'
+      },
+      parameters: { type: 'object', properties: {} },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: { ok: { type: 'boolean' }, message: { type: 'string' } },
+          required: ['ok', 'message'],
+        },
+        render: (_args, value) => [{ type: 'text', text: value.message ?? '' }],
+      },
+      async execute() {
+        const r = await callEngine({ op: 'index' }, 20000)
+        if (r && r.error) return { ok: false, message: '引擎不可用: ' + r.error }
+        const lines = [`共 ${r.total ?? 0} 条长期记忆`]
+        const doms = Object.entries(r.domains || {}).map(([k, v]) => `${k} ${v}`).join(' / ')
+        const types = Object.entries(r.types || {}).map(([k, v]) => `${k} ${v}`).join(' / ')
+        if (doms) lines.push('域: ' + doms)
+        if (types) lines.push('类型: ' + types)
+        const cats = Array.isArray(r.categories) ? r.categories.slice(0, 20) : []
+        if (cats.length > 0) {
+          lines.push('类别:')
+          for (const c of cats) lines.push(`- ${c.title || c.key}（${c.n} 条，${c.domain || ''}）`)
+        }
+        lines.push('（细节用 mem_read 检索展开）')
+        return { ok: true, message: lines.join('\n') }
+      },
+    }), 'shiguan-memory: mem_index tool')
 
     // mem_stats：引擎状态
     ctx.effect(() => ctx.tools.register({
