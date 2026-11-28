@@ -28,6 +28,9 @@ struct Database {
 bool rebuild_index(const std::string& db_path,
                    const std::vector<StoredEntry>& entries,
                    const std::vector<std::vector<float>>& vecs);
+// 单条增量索引（写路径 O(1)：不触发全量重建；表缺失时自动建表）
+bool index_put(const std::string& db_path, const IndexRow& row);
+bool index_remove(const std::string& db_path, const std::string& id);
 // 读取索引（条目 + 向量）
 bool load_index(const std::string& db_path, std::vector<IndexRow>& out);
 // 关联图边：读取 / Hebbian 共读强化 / 时间衰减
