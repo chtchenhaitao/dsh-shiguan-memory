@@ -147,11 +147,44 @@ export function apply(ctx, rawConfig = {}) {
         return sendJson(res, 200, { ok: true, entries: r?.entries ?? [] })
       }
       // 修正 / 删除 / 置顶（可审计操作）：面板与工具共用
-      const readBody = () => new Promise((resolve) => {
-        let b = ''
-        req.on('data', (c) => { b += c })
-        req.on('end', () => { try { resolve(JSON.parse(b || '{}')) } catch { resolve({}) } })
-      })
+      // body 读取：流式 async 迭代（对齐 dsh-memory-evolve 实现；req.on 在本宿主不可靠）
+      const readBody = async (maxBytes = 64 * 1024) => {
+        // 宿主若已解析 body 直接复用
+        if (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) return req.body
+        let raw = ''
+        for await (const chunk of req) {
+          raw += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8')
+          if (raw.length > maxBytes) throw new Error('body too large')
+        }
+        if (!raw) return {}
+        try {
+          return JSON.parse(raw)
+        } catch {
+          throw new Error('invalid JSON body: ' + JSON.stringify(raw.slice(0, 80)))
+        }
+      }
+      // 同源校验（防 CSRF）：精确 application/json + Origin 必须存在且与 Host 一致
+      const sameOriginGuard = () => {
+        const ct = String(req.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase()
+        if (ct !== 'application/json') return '请求必须为 application/json'
+        const host = String(req.headers.host ?? '')
+        const origin = String(req.headers.origin ?? '')
+        if (origin === '') return '缺少 Origin 头，已拒绝'
+        let originHost = ''
+        try {
+          originHost = new URL(origin).host
+        } catch {
+          return '跨站请求已拒绝'
+        }
+        if (originHost !== host) return '跨站请求已拒绝'
+        return null
+      }
+      const isMutation = req.method === 'POST' &&
+        (route === '/api/correct' || route === '/api/delete' || route === '/api/pin' || route === '/api/importjson')
+      if (isMutation) {
+        const guard = sameOriginGuard()
+        if (guard) return sendJson(res, 403, { ok: false, error: guard })
+      }
       if (req.method === 'GET' && route === '/api/get') {
         const r = await callEngine({ op: 'get', id: url.searchParams.get('id') ?? '' }, 30000)
         if (r && r.error) return sendJson(res, 500, { ok: false, error: r.error })
