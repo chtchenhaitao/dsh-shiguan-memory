@@ -90,17 +90,30 @@ export function apply(ctx, rawConfig = {}) {
   let refreshSeq = 0
   let distillTick = 0
 
-  // daemon 长驻 + 看护重启；请求级失败自动回退一次性调用
-  const client = new EngineClient({
-    exe: config.enginePath,
-    root: config.root,
-    db: config.db,
-    onState: () => {},
-  })
-  client.start()
-  ctx.on('dispose', () => client.dispose())
+  // 全插件注册防护：任何单项注册失败都不应拖垮 DSH 启动（社区 #2603/#5076）
+  const safeReg = (label, fn) => {
+    try { fn() } catch (e) { console.warn('[shiguan-memory] ' + label + ' 注册失败（其余功能继续）: ' + e) }
+  }
+
+  // daemon 长驻 + 看护重启；创建失败降级为一次性调用，不抛出
+  let client = null
+  try {
+    client = new EngineClient({
+      exe: config.enginePath,
+      root: config.root,
+      db: config.db,
+      onState: () => {},
+    })
+    client.start()
+    ctx.on('dispose', () => { try { client.dispose() } catch {} })
+  } catch (e) {
+    console.warn('[shiguan-memory] 引擎守护进程启动失败，降级为一次性调用: ' + e)
+  }
   async function callEngine(payload, timeoutMs = 20000) {
-    return client.request(payload, timeoutMs)
+    if (client) {
+      try { return await client.request(payload, timeoutMs) } catch { /* 降到一次性调用 */ }
+    }
+    return callEngineOnce(config, payload, timeoutMs)
   }
 
   // ---- Web API（记忆变更轨迹可视化数据面；无 webServer 的面静默降级） ----
@@ -307,16 +320,16 @@ export function apply(ctx, rawConfig = {}) {
       return next()
     })
 
-    ctx.effect(() => ctx.systemPrompt.context({
+    safeReg('shiguan-memory: snapshot', () => ctx.effect(() => ctx.systemPrompt.context({
       name: 'shiguan:snapshot',
       order: 400,
       text: () => snapshot,
-    }), 'shiguan-memory: snapshot')
+    }), 'shiguan-memory: snapshot'))
   }
 
   if (config.injectTools) {
     // mem_read：概率检索（recency+importance+relevance 三因子 + 温度采样，引擎内实现）
-    ctx.effect(() => ctx.tools.register({
+    safeReg('shiguan-memory: mem_read tool', () => ctx.effect(() => ctx.tools.register({
       name: 'mem_read',
       get description() {
         return '读取本机记忆引擎（史官）中与给定文本最相关的长期记忆；支持域过滤；返回内容含关联记忆'
@@ -358,10 +371,10 @@ export function apply(ctx, rawConfig = {}) {
         }
         return { ok: true, matches: s }
       },
-    }), 'shiguan-memory: mem_read tool')
+    }), 'shiguan-memory: mem_read tool'))
 
     // mem_write：模型写入 → 待确认队列（设计决策：模型写的记忆需确认才入 LTM）
-    ctx.effect(() => ctx.tools.register({
+    safeReg('shiguan-memory: mem_write tool', () => ctx.effect(() => ctx.tools.register({
       name: 'mem_write',
       get description() {
         return '向记忆引擎提交一条新记忆（进入待确认队列 pending；用户用 mem_confirm 确认后成为长期记忆）。按事实简要记录关键内容，不超过 80 字'
@@ -408,10 +421,10 @@ export function apply(ctx, rawConfig = {}) {
           ? { ok: true, message: `已入待确认队列（id=${id}），用户 mem_confirm ${id} 后成为长期记忆` }
           : { ok: false, message: '写入失败' }
       },
-    }), 'shiguan-memory: mem_write tool')
+    }), 'shiguan-memory: mem_write tool'))
 
     // mem_confirm：用户确认待确认条目入 LTM
-    ctx.effect(() => ctx.tools.register({
+    safeReg('shiguan-memory: mem_confirm tool', () => ctx.effect(() => ctx.tools.register({
       name: 'mem_confirm',
       get description() { return '确认待确认队列（pending）中的一条记忆，使其成为长期记忆（LTM）' },
       parameters: {
@@ -437,10 +450,10 @@ export function apply(ctx, rawConfig = {}) {
           ? { ok: true, message: `已确认入长期记忆：${args.id}` }
           : { ok: false, message: `确认失败（id 不存在？）：${args.id}` }
       },
-    }), 'shiguan-memory: mem_confirm tool')
+    }), 'shiguan-memory: mem_confirm tool'))
 
     // mem_migrate：旧插件 Markdown 记忆一次性导入（dryrun 默认预览）
-    ctx.effect(() => ctx.tools.register({
+    safeReg('shiguan-memory: mem_migrate tool', () => ctx.effect(() => ctx.tools.register({
       name: 'mem_migrate',
       get description() {
         return '把旧记忆插件（dsh-memory-evolve）的 Markdown 记忆文件导入《史官》长期记忆：按条目切分、去日期前缀、θ_dup 去重合并。dryrun=true 仅解析预览不写库'
@@ -480,10 +493,10 @@ export function apply(ctx, rawConfig = {}) {
         if (r && r.dryrun) return { ok: true, message: `解析到 ${r.entries} 条记忆（dryrun 未写库）。确认无误后用 dryrun:false 执行导入` }
         return { ok: true, message: `导入完成：entries=${r.entries} imported=${r.imported} merged=${r.merged} failed=${r.failed}` }
       },
-    }), 'shiguan-memory: mem_migrate tool')
+    }), 'shiguan-memory: mem_migrate tool'))
 
     // mem_history：记忆变更轨迹（事件流）
-    ctx.effect(() => ctx.tools.register({
+    safeReg('shiguan-memory: mem_history tool', () => ctx.effect(() => ctx.tools.register({
       name: 'mem_history',
       get description() {
         return '查看记忆变更轨迹：某条记忆（或全库）的创建/压缩/归档/复活/删除/读取等事件时间线'
@@ -519,10 +532,10 @@ export function apply(ctx, rawConfig = {}) {
           message: evs.map((e) => `[${fmt(e.ts)}] ${e.id} ${e.type}: ${e.detail}`).join('\n'),
         }
       },
-    }), 'shiguan-memory: mem_history tool')
+    }), 'shiguan-memory: mem_history tool'))
 
     // mem_correct：手动修正记忆正文（可审计）
-    ctx.effect(() => ctx.tools.register({
+    safeReg('shiguan-memory: mem_correct tool', () => ctx.effect(() => ctx.tools.register({
       name: 'mem_correct',
       get description() {
         return '手动修正一条已存记忆的正文（修正动作记入记忆轨迹，可审计）。修正后即刻重建索引生效'
@@ -549,10 +562,10 @@ export function apply(ctx, rawConfig = {}) {
         if (r && r.error) return { ok: false, message: '修正失败: ' + r.error }
         return { ok: true, message: '已修正记忆 ' + (r.corrected ?? args.id) }
       },
-    }), 'shiguan-memory: mem_correct tool')
+    }), 'shiguan-memory: mem_correct tool'))
 
     // mem_delete：删除记忆（可审计）
-    ctx.effect(() => ctx.tools.register({
+    safeReg('shiguan-memory: mem_delete tool', () => ctx.effect(() => ctx.tools.register({
       name: 'mem_delete',
       get description() {
         return '删除一条记忆（物理删除记忆文件并重建索引；删除动作记入轨迹）'
@@ -576,10 +589,10 @@ export function apply(ctx, rawConfig = {}) {
         if (r && r.error) return { ok: false, message: '删除失败: ' + r.error }
         return { ok: true, message: '已删除记忆 ' + (r.deleted ?? args.id) }
       },
-    }), 'shiguan-memory: mem_delete tool')
+    }), 'shiguan-memory: mem_delete tool'))
 
     // mem_export：导出全部记忆（生态互操作/备份，Markdown 或 JSONL）
-    ctx.effect(() => ctx.tools.register({
+    safeReg('shiguan-memory: mem_export tool', () => ctx.effect(() => ctx.tools.register({
       name: 'mem_export',
       get description() {
         return '把全部记忆导出为 Markdown 或 JSONL 文件（含元数据与正文，可用于备份、迁移或与其他记忆工具协同）'
@@ -609,10 +622,10 @@ export function apply(ctx, rawConfig = {}) {
         if (r && r.error) return { ok: false, message: '导出失败: ' + r.error }
         return { ok: true, message: `已导出 ${r.exported} 条记忆（${r.format}）到 ${r.path}` }
       },
-    }), 'shiguan-memory: mem_export tool')
+    }), 'shiguan-memory: mem_export tool'))
 
     // mem_index：记忆目录索引（渐进式披露的浏览入口）
-    ctx.effect(() => ctx.tools.register({
+    safeReg('shiguan-memory: mem_index tool', () => ctx.effect(() => ctx.tools.register({
       name: 'mem_index',
       get description() {
         return '查看记忆目录索引（渐进式披露）：记忆总数、域/类型分布、类别骨架。只返回目录不发正文，细节再用 mem_read 展开'
@@ -643,10 +656,10 @@ export function apply(ctx, rawConfig = {}) {
         lines.push('（细节用 mem_read 检索展开）')
         return { ok: true, message: lines.join('\n') }
       },
-    }), 'shiguan-memory: mem_index tool')
+    }), 'shiguan-memory: mem_index tool'))
 
     // mem_stats：引擎状态
-    ctx.effect(() => ctx.tools.register({
+    safeReg('shiguan-memory: mem_stats tool', () => ctx.effect(() => ctx.tools.register({
       name: 'mem_stats',
       get description() { return '查看记忆引擎（史官）状态：节点/边数、存储配额、CPU 负载、线程数、GPU 名' },
       parameters: { type: 'object', properties: {} },
@@ -671,6 +684,6 @@ export function apply(ctx, rawConfig = {}) {
         if (g && !g.error) parts.push(`节点 ${g.nodes ?? 0} 边 ${g.edges ?? 0}`)
         return { ok: !(p && p.error), message: parts.join(' | ') }
       },
-    }), 'shiguan-memory: mem_stats tool')
+    }), 'shiguan-memory: mem_stats tool'))
   }
 }
