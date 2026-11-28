@@ -181,7 +181,12 @@ static int cmd_verify(int argc, char** argv) {
     }
 
     std::ifstream f(q_path);
-    json qs; f >> qs;
+    json qs;
+    try { f >> qs; }
+    catch (const std::exception& e) {
+        std::cerr << "[fail] queries.json parse: " << e.what() << "\n";
+        return 5;
+    }
     int hit_q = 0; double mrr = 0.0; int total = 0;
     int assoc_total = 0, assoc_hit = 0;
     std::vector<std::string> misses, assoc_misses;
@@ -190,7 +195,16 @@ static int cmd_verify(int argc, char** argv) {
         std::vector<std::string> expect;
         if (qj.contains("expect"))
             for (auto& e : qj["expect"]) expect.push_back(e.get<std::string>());
-        std::string assoc = qj.value("assoc", "");
+        // assoc 兼容字符串与数组两种写法（数组取全部为期望集合）
+        std::vector<std::string> assoc_wants;
+        if (qj.contains("assoc")) {
+            const auto& av = qj["assoc"];
+            if (av.is_array()) {
+                for (auto& e : av) if (e.is_string()) assoc_wants.push_back(e.get<std::string>());
+            } else if (av.is_string()) {
+                assoc_wants.push_back(av.get<std::string>());
+            }
+        }
         total++;
         auto qv = emb.embed(tok.encode(q));
         auto scored = score_all(qv, mems, ar, ai, arel, tau);
@@ -222,7 +236,7 @@ static int cmd_verify(int argc, char** argv) {
             misses.push_back(line);
         }
         // 连读：检索到的 top-K 高分记忆全部作种子（激活=GA 得分占比），传播一跳
-        if (!assoc.empty() && !top.empty()) {
+        if (!assoc_wants.empty() && !top.empty()) {
             assoc_total++;
             std::vector<std::pair<int, float>> seeds;
             double s0 = ga.count((int)top[0]) ? ga[(int)top[0]] : 1.0;
@@ -230,11 +244,15 @@ static int cmd_verify(int argc, char** argv) {
                 seeds.push_back({(int)idx, (float)(ga.count((int)idx) ? ga[(int)idx] / s0 : 0.0)});
             auto sp = ppr(ids, edges, seeds, ppr_alpha, 10, 3);
             bool a_hit = false;
-            for (auto& [ni, a] : sp) if (ids[ni] == assoc) a_hit = true;
+            for (auto& [ni, a] : sp)
+                for (auto& w : assoc_wants)
+                    if (ids[ni] == w) a_hit = true;
             if (a_hit) assoc_hit++;
             else {
+                std::string wantline;
+                for (auto& w : assoc_wants) wantline += " " + w;
                 std::string line = "ASSOC_MISS [" + q + "] seed=" + mems[top[0]].id
-                                 + " want=" + assoc + " got:";
+                                 + " want=" + wantline + " got:";
                 for (auto& [ni, a] : sp) line += " " + ids[ni];
                 line += " | top5:";
                 for (auto idx : top) line += " " + mems[idx].id;
