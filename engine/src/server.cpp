@@ -245,11 +245,14 @@ int serve(const std::string& root, const std::string& db_path,
         } else if (op == "stm") {
             std::string text = req.value("text", "");
             float imp = estimate_importance(text);
-            if (imp < 1.0f) resp["accepted"] = false;
+            // force：自动记忆链路用——用户消息即使低分也入队（寒暄仍拒绝）
+            bool force = req.value("force", false);
+            bool accepted = imp >= 1.0f || (force && imp > -1.0f);
+            if (!accepted) resp["accepted"] = false;
             else {
-                stm_append(root, req.value("domain", "global"),
-                           req.value("session", "default"), text, imp);
-                resp["accepted"] = true;
+                bool ok = stm_append(root, req.value("domain", "global"),
+                                      req.value("session", "default"), text, imp);
+                resp["accepted"] = ok;
             }
             resp["imp"] = imp;
         } else if (op == "consolidate") {
@@ -332,6 +335,72 @@ int serve(const std::string& root, const std::string& db_path,
             else {
                 resp["nodes"] = (int)S.idx.size();
                 resp["edges"] = (int)S.edges.size();
+            }
+        } else if (op == "distill") {
+            // L3 蒸馏（参考 dsh-prime-memory / light-memory）：规则/用户类 + 高读取事实
+            // → 聚合为一条「公约·画像」条目（id=convention, imp 0.95），检索天然高分注入。
+            if (!S.ensure_loaded()) { resp["error"] = "load failed"; }
+            else {
+                std::vector<const IndexRow*> picks;
+                for (auto& r : S.idx) {
+                    const auto& m = r.meta;
+                    if (m.id == "convention") continue;
+                    if (m.type == "rule" || m.type == "user" || m.reads >= 2) picks.push_back(&r);
+                }
+                std::sort(picks.begin(), picks.end(), [](const IndexRow* a, const IndexRow* b) {
+                    double sa = a->meta.importance + a->meta.reads * 0.05;
+                    double sb = b->meta.importance + b->meta.reads * 0.05;
+                    return sa > sb;
+                });
+                std::string body;
+                int cnt = 0;
+                for (auto* p : picks) {
+                    size_t pi = (size_t)(p - &S.idx[0]);
+                    std::string text = (pi < S.texts.size() && !S.texts[pi].empty())
+                                       ? S.texts[pi] : p->meta.id;
+                    std::string line = "- [" + p->meta.domain + "] " + text.substr(0, 70);
+                    if (body.size() + line.size() > 1500) break;
+                    body += line + "\n";
+                    cnt++;
+                }
+                std::string txt = "【公约·画像】核心约定与长期事实（自动蒸馏，共 "
+                                + std::to_string(cnt) + " 条）：\n" + body;
+                // 现有 convention 条目
+                const IndexRow* convRow = nullptr;
+                for (auto& r : S.idx) if (r.meta.id == "convention") convRow = &r;
+                std::string oldText;
+                if (convRow) {
+                    size_t ci = (size_t)(convRow - &S.idx[0]);
+                    if (ci < S.texts.size()) oldText = S.texts[ci];
+                }
+                if (oldText != txt) {
+                    int64_t now2 = (int64_t)std::time(nullptr);
+                    if (convRow) {
+                        Meta m = convRow->meta;
+                        m.last_read = now2;
+                        m.reads++;
+                        write_memory(root, m, txt);
+                        event_log(db_path, "convention", "superseded", "distilled update cnt=" + std::to_string(cnt));
+                    } else {
+                        Meta m;
+                        m.id = "convention";
+                        m.domain = "global";
+                        m.type = "rule";
+                        m.cluster = "";
+                        m.state = "ltm";
+                        m.importance = 0.95f;
+                        m.created = now2;
+                        m.last_read = now2;
+                        write_memory(root, m, txt);
+                        event_log(db_path, "convention", "created", "distilled create cnt=" + std::to_string(cnt));
+                    }
+                    rebuild_from_disk(root, db_path, S.tok, S.emb);
+                    S.mark_dirty();
+                    resp["updated"] = true;
+                } else {
+                    resp["updated"] = false;
+                }
+                resp["count"] = cnt;
             }
         } else if (op == "backfill") {
             // 事件回填：为尚无轨迹的记忆补一条 created（用记忆真实创建时间）
