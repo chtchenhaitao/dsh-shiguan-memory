@@ -36,6 +36,39 @@ bool valid_name(const std::string& s) {
     return true;
 }
 
+bool save_version(const std::string& root, const std::string& id,
+                  const std::string& text, int keep) {
+    try {
+        if (!valid_name(id) || text.empty()) return false;
+        std::string dir = root + "/meta/versions/" + id;
+        fs::create_directories(fs::u8path(dir));
+        int64_t ts = (int64_t)std::time(nullptr);
+        // 同秒多次改动：追加序号避免覆盖
+        std::string path = dir + "/" + std::to_string(ts) + ".md";
+        for (int n = 1; fs::exists(fs::u8path(path)) && n < 100; n++)
+            path = dir + "/" + std::to_string(ts) + "_" + std::to_string(n) + ".md";
+        std::ofstream f(fs::u8path(path), std::ios::binary);
+        if (!f) return false;
+        f << text;
+        f.close();
+        // 只保留最近 keep 份（按文件名时间戳排序）
+        std::vector<std::pair<std::string, std::string>> all; // name -> path
+        for (auto& de : fs::directory_iterator(fs::u8path(dir))) {
+            if (!de.is_regular_file()) continue;
+            all.push_back({de.path().filename().string(), de.path().string()});
+        }
+        std::sort(all.begin(), all.end());
+        if ((int)all.size() > keep) {
+            int drop = (int)all.size() - keep;
+            for (int i = 0; i < drop; i++) {
+                std::error_code ec;
+                fs::remove(fs::u8path(all[i].second), ec);
+            }
+        }
+        return true;
+    } catch (...) { return false; }
+}
+
 bool write_memory(const std::string& root, const Meta& m, const std::string& text) {
     try {
         // 防御：id/domain/cluster 任一含路径分隔或上级引用直接拒绝（写入前统一校验）
