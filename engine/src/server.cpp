@@ -23,6 +23,7 @@
 #include <map>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include "../third_party/nlohmann/json.hpp"
 
 namespace shiguan {
@@ -84,14 +85,23 @@ struct ServeState {
     std::vector<std::string> texts;
     Bm25Index bm;
     bool dirty = true;
+    int64_t db_mtime = 0;
 
     bool ensure_loaded() {
         if (!loaded) {
             if (!tok.load(models_dir + "/tokenizer.json")) return false;
             if (!emb.load(exe_dir + "/onnxruntime.dll",
-                          models_dir + "/model_quantized.onnx", threads)) return false;
-            loaded = true;
+                          models_dir + "/model_quantized.onnx", threads)) return false;            loaded = true;
         }
+        // 外部进程（另一个引擎实例 / 工具调用）改了索引 → 自动重载，避免读旧快照
+        try {
+            std::error_code mec;
+            auto mt = (int64_t)std::filesystem::last_write_time(std::filesystem::u8path(db), mec).time_since_epoch().count();
+            if (!mec) {
+                if (db_mtime != 0 && mt != db_mtime) dirty = true;
+                db_mtime = mt;
+            }
+        } catch (...) { }
         if (dirty) {
             idx.clear();
             edges.clear();
@@ -547,6 +557,85 @@ int serve(const std::string& root, const std::string& db_path,
                     resp["text"] = (size_t)found < S.texts.size() ? S.texts[found] : "";
                 }
             }
+        } else if (op == "versions") {
+            // 最近变更版本（正文快照，供面板展示与一键恢复）
+            std::string id = sval(req, "id", "");
+            int limit = ival(req, "limit", 3);
+            if (limit < 1) limit = 1;
+            if (limit > 10) limit = 10;
+            if (!valid_name(id)) resp["error"] = "invalid id";
+            else {
+                json arr = json::array();
+                try {
+                    std::string dir = root + "/meta/versions/" + id;
+                    if (std::filesystem::exists(std::filesystem::u8path(dir))) {
+                        std::vector<std::pair<std::string, std::string>> all;
+                        for (auto& de : std::filesystem::directory_iterator(std::filesystem::u8path(dir))) {
+                            if (!de.is_regular_file()) continue;
+                            all.push_back({de.path().filename().string(), de.path().string()});
+                        }
+                        std::sort(all.begin(), all.end());
+                        std::reverse(all.begin(), all.end()); // 新→旧
+                        for (auto& [name, path] : all) {
+                            if ((int)arr.size() >= limit) break;
+                            std::ifstream f(std::filesystem::u8path(path), std::ios::binary);
+                            std::stringstream ss;
+                            ss << f.rdbuf();
+                            std::string body = ss.str();
+                            json v;
+                            size_t dot = name.find('.');
+                            v["ts"] = (dot == std::string::npos) ? name : name.substr(0, dot);
+                            v["len"] = (int)body.size();
+                            std::string prev = body;
+                            size_t p0 = prev.find_first_not_of(" \t\r\n");
+                            if (p0 != std::string::npos) prev = prev.substr(p0);
+                            v["preview"] = safe_snippet(prev, 80);
+                            v["text"] = body;
+                            arr.push_back(v);
+                        }
+                    }
+                } catch (...) { }
+                resp["versions"] = arr;
+            }
+        } else if (op == "restore") {
+            // 恢复到指定版本（ts 来自 versions 列表）
+            std::string id = sval(req, "id", "");
+            std::string ts = sval(req, "ts", "");
+            if (!valid_name(id) || ts.empty()) resp["error"] = "id/ts required";
+            else if (!S.ensure_loaded()) resp["error"] = "load failed";
+            else {
+                std::string path = root + "/meta/versions/" + id + "/" + ts + ".md";
+                std::ifstream f(std::filesystem::u8path(path), std::ios::binary);
+                if (!f) resp["error"] = "version not found";
+                else {
+                    std::stringstream ss;
+                    ss << f.rdbuf();
+                    std::string oldText = ss.str();
+                    int found = -1;
+                    for (size_t i = 0; i < S.idx.size(); i++)
+                        if (S.idx[i].meta.id == id) { found = (int)i; break; }
+                    if (found < 0) resp["error"] = "not found";
+                    else {
+                        // 恢复前先给当前版本留档（可再恢复）
+                        size_t ci = (size_t)found;
+                        if (ci < S.texts.size()) save_version(root, id, S.texts[ci]);
+                        Meta m = S.idx[found].meta;
+                        m.last_read = (int64_t)std::time(nullptr);
+                        if (!write_memory(root, m, oldText)) resp["error"] = "write failed";
+                        else {
+                            event_log(db_path, id, "restored",
+                                      "restored version " + ts + " len=" + std::to_string(oldText.size()));
+                            IndexRow nr;
+                            nr.meta = m;
+                            nr.path = ltm_dir(root, m) + "/" + m.id + ".md";
+                            nr.vec = S.emb.embed(S.tok.encode(oldText));
+                            index_put(db_path, nr);
+                            S.mark_dirty();
+                            resp["restored"] = id;
+                        }
+                    }
+                }
+            }
         } else if (op == "correct") {
             // 手动修正记忆正文（可审计：事件 corrected）
             std::string id = sval(req, "id", "");
@@ -561,6 +650,8 @@ int serve(const std::string& root, const std::string& db_path,
                 else {
                     Meta m = S.idx[found].meta;
                     m.last_read = (int64_t)std::time(nullptr);
+                    // 改动前留一份旧版本（最近 3 份可恢复）
+                    if ((size_t)found < S.texts.size()) save_version(root, id, S.texts[found]);
                     write_memory(root, m, text);
                     event_log(db_path, id, "corrected", "manual edit len=" + std::to_string(text.size()));
                     {
@@ -586,6 +677,8 @@ int serve(const std::string& root, const std::string& db_path,
                 if (found < 0) resp["error"] = "not found";
                 else {
                     std::error_code ec;
+                    // 删除前留一份正文（可从「最近变更」恢复）
+                    if ((size_t)found < S.texts.size()) save_version(root, id, S.texts[found]);
                     std::filesystem::remove(S.idx[found].path, ec);
                     event_log(db_path, id, "deleted", "manual delete: " + S.idx[found].path);
                     index_remove(db_path, id);
@@ -849,6 +942,8 @@ int serve(const std::string& root, const std::string& db_path,
                     m["reads"] = r.meta.reads;
                     m["level"] = r.meta.level;
                     m["state"] = r.meta.state;
+                    m["created"] = r.meta.created;
+                    m["last_read"] = r.meta.last_read;
                     if (i < S.texts.size() && !S.texts[i].empty())
                         m["text"] = safe_snippet(S.texts[i], 80);
                     arr.push_back(m);
