@@ -216,6 +216,8 @@ int upsert_ltm(const std::string& root, const std::string& db_path,
     if (dup_i >= 0 && best > dup_threshold) {
         StoredEntry& e = existing[dup_i];
         std::string old = e.text;
+        // 改动前留旧版本（最近 3 份可从面板恢复）
+        save_version(root, e.meta.id, old);
         e.text = text;                 // 新文胜旧文（supersede）
         e.meta.last_read = now;
         e.meta.reads++;
