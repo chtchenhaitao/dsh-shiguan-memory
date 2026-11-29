@@ -255,7 +255,25 @@ window.__ModuleLoader__.load({
                 background: 'var(--dsw-alias-bg-secondary)', borderRadius: 8, padding: 12,
                 fontSize: 13, marginBottom: 12, color: 'var(--dsw-alias-text-secondary)',
               },
-            }, '这条记忆已被删除或合并（正文不再保留），下面仅显示它曾经的变更轨迹。'),
+            }, '这条记忆已被删除（正文不在了），但保留了变更轨迹与最近版本——可一键恢复。'),
+            versions.length > 0 ? h('div', { style: { marginBottom: 12 } },
+              h('div', { style: { fontSize: 13, fontWeight: 600, marginBottom: 6 } }, '最近版本（可恢复）'),
+              versions.map((v) => h('div', {
+                key: v.ts,
+                style: { display: 'flex', gap: 8, alignItems: 'center', padding: '6px 0', borderBottom: '1px solid var(--dsw-alias-divider)' },
+              },
+              h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-text-tertiary)', flexShrink: 0 } }, String(v.ts).slice(0, 10)),
+              h('span', { style: { flex: 1, fontSize: 12, color: 'var(--dsw-alias-text-secondary)', wordBreak: 'break-all' } }, (v.preview || '').slice(0, 60)),
+              h('button', {
+                onClick: async () => {
+                  if (!window.confirm('用这个版本恢复这条记忆？')) return
+                  setBusy(true); setNotice('')
+                  try { await apiPost('/api/restore', { id: focus, ts: v.ts }); setNotice('已恢复'); load() }
+                  catch (e) { setNotice('恢复失败: ' + e.message) }
+                  setBusy(false)
+                },
+                style: { padding: '2px 10px', fontSize: 12, flexShrink: 0 },
+              }, '恢复')))) : null,
             h('div', { style: { fontSize: 13, fontWeight: 600, marginBottom: 6 } }, '变更轨迹（全程可审计）'),
             evs.length === 0 ? h('div', { style: { color: 'var(--dsw-alias-text-tertiary)' } }, '暂无轨迹') :
               h('div', {},
