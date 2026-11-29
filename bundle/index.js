@@ -11,7 +11,7 @@
  * 决策冻结：注入侧只有记忆快照、不含聊天历史；模型写入默认进 pending
  * 待确认队列；手动记忆豁免遗忘压缩（引擎侧保证）。
  */
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -36,6 +36,7 @@ function resolveConfig(raw = {}) {
     snapshotK: raw.snapshotK ?? 6,
     snapshotBudget: raw.snapshotBudget ?? 1200,
     snapshotMode: raw.snapshotMode === 'full' ? 'full' : 'index', // index=渐进式披露（目录骨架）
+    snapshotRelated: raw.snapshotRelated === true, // 是否附「本轮相关 id」（会降低缓存命中，默认关）
     autoRemember: raw.autoRemember !== false,
     oldPluginHintPath: raw.oldPluginHintPath ?? '',
   }
@@ -90,6 +91,52 @@ export function apply(ctx, rawConfig = {}) {
   let refreshSeq = 0
   let distillTick = 0
 
+  // ---- 零命令安装：首次加载若缺运行时/模型，后台自动下载（无需用户敲命令） ----
+  let setupState = 'ok' // ok | downloading | failed
+  let setupTimer = null
+  const modelDirOf = (exePath) => join(dirname(exePath), '..', 'models')
+  function assetsReady() {
+    try {
+      const engineDir = dirname(config.enginePath)
+      const md = modelDirOf(config.enginePath)
+      return existsSync(config.enginePath) &&
+        existsSync(join(engineDir, 'onnxruntime.dll')) &&
+        existsSync(join(md, 'model_quantized.onnx')) &&
+        existsSync(join(md, 'tokenizer.json'))
+    } catch { return false }
+  }
+  function startAutoSetup() {
+    if (setupState === 'downloading') return
+    setupState = 'downloading'
+    console.warn('[shiguan-memory] 首次运行：后台自动下载运行时与模型（约 60MB，一次性），完成后自动就绪，无需任何命令')
+    try {
+      const ps = spawn('powershell', [
+        '-NoProfile', '-ExecutionPolicy', 'Bypass',
+        '-File', join(HERE, 'scripts', 'setup.ps1'),
+      ], { detached: true, stdio: 'ignore', windowsHide: true })
+      ps.unref()
+    } catch (e) {
+      setupState = 'failed'
+      console.warn('[shiguan-memory] 自动下载启动失败: ' + e)
+    }
+    let tries = 0
+    setupTimer = setInterval(() => {
+      tries++
+      if (assetsReady()) {
+        clearInterval(setupTimer)
+        setupTimer = null
+        setupState = 'ok'
+        console.warn('[shiguan-memory] 记忆引擎已就绪')
+        if (client) { try { client.start() } catch {} }
+      } else if (tries > 90) {
+        clearInterval(setupTimer)
+        setupTimer = null
+        setupState = 'failed'
+        console.warn('[shiguan-memory] 自动下载超时：可在插件目录手动运行 scripts/setup.ps1')
+      }
+    }, 10000)
+  }
+
   // 全插件注册防护：任何单项注册失败都不应拖垮 DSH 启动（社区 #2603/#5076）
   const safeReg = (label, fn) => {
     try { fn() } catch (e) { console.warn('[shiguan-memory] ' + label + ' 注册失败（其余功能继续）: ' + e) }
@@ -115,6 +162,9 @@ export function apply(ctx, rawConfig = {}) {
     }
     return callEngineOnce(config, payload, timeoutMs)
   }
+
+  // 首次加载自动补齐运行时/模型（零命令安装）
+  if (!assetsReady()) startAutoSetup()
 
   // ---- Web API（记忆变更轨迹可视化数据面；无 webServer 的面静默降级） ----
   // ---- Web API（记忆变更轨迹可视化数据面；无 webServer 的面静默降级） ----
@@ -184,6 +234,17 @@ export function apply(ctx, rawConfig = {}) {
       if (isMutation) {
         const guard = sameOriginGuard()
         if (guard) return sendJson(res, 403, { ok: false, error: guard })
+      }
+      if (req.method === 'GET' && route === '/api/versions') {
+        const r = await callEngine({ op: 'versions', id: url.searchParams.get('id') ?? '', limit: 3 }, 30000)
+        if (r && r.error) return sendJson(res, 500, { ok: false, error: r.error })
+        return sendJson(res, 200, { ok: true, versions: r?.versions ?? [] })
+      }
+      if (req.method === 'POST' && route === '/api/restore') {
+        const b = await readBody()
+        const r = await callEngine({ op: 'restore', id: String(b.id ?? ''), ts: String(b.ts ?? '') }, 60000)
+        if (r && r.error) return sendJson(res, 500, { ok: false, error: r.error })
+        return sendJson(res, 200, { ok: true })
       }
       if (req.method === 'GET' && route === '/api/get') {
         const r = await callEngine({ op: 'get', id: url.searchParams.get('id') ?? '' }, 30000)
@@ -264,37 +325,51 @@ export function apply(ctx, rawConfig = {}) {
     try { apiDispose?.() } catch {}
   })
 
+  let snapshotSig = ''
   async function refreshSnapshot(userText) {
     const seq = ++refreshSeq
     if (config.snapshotMode === 'index') {
-      // 渐进式披露（参考 dsh-engramory）：只注入记忆目录骨架，细节靠 mem_read 按需展开
-      const [idx, rel] = await Promise.all([
-        callEngine({ op: 'index' }, 20000).catch(() => null),
-        callEngine({ op: 'query', text: userText || '', k: Math.max(2, Math.min(4, config.snapshotK)) }, 20000).catch(() => null),
-      ])
+      // 渐进式披露：只注入记忆目录骨架。为保住 prompt 缓存命中率：
+      // 快照内容保持稳定——仅当「记忆集合签名」变化时才重写（字节不变 → 前缀缓存可复用）。
+      const idx = await callEngine({ op: 'index' }, 20000).catch(() => null)
       if (seq !== refreshSeq) return
-      if (!idx || idx.error) { snapshot = ''; return }
+      if (!idx || idx.error) return // 引擎暂不可用：保留旧快照，不破坏稳定性
+      const cats = Array.isArray(idx.categories) ? idx.categories.slice(0, 8) : []
+      const sig = [
+        idx.total ?? 0,
+        JSON.stringify(idx.domains || {}),
+        JSON.stringify(idx.types || {}),
+        cats.map((c) => `${c.key}:${c.n}:${c.title || ''}`).join('|'),
+      ].join('#')
+      if (sig === snapshotSig) return // 内容未变：系统提示词保持字节级一致（缓存友好）
       const lines = []
       lines.push(`【记忆索引】共 ${idx.total ?? 0} 条长期记忆（下面是目录骨架；需要细节用 mem_read 检索展开，不要凭印象猜）`)
       const doms = Object.entries(idx.domains || {}).map(([k, v]) => `${k} ${v}`).join(' / ')
       const types = Object.entries(idx.types || {}).map(([k, v]) => `${k} ${v}`).join(' / ')
       if (doms) lines.push('域: ' + doms)
       if (types) lines.push('类型: ' + types)
-      const cats = Array.isArray(idx.categories) ? idx.categories.slice(0, 8) : []
       if (cats.length > 0) {
         lines.push('类别:')
         for (const c of cats) lines.push(`- ${c.title || c.key}（${c.n} 条，${c.domain || ''}）`)
       }
-      if (rel && Array.isArray(rel.matches) && rel.matches.length > 0) {
-        lines.push('与本轮相关: ' + rel.matches.slice(0, 4).map((m) => m.id).join(', '))
+      // 可选：本轮相关 id（默认关闭——它会每轮变化并击穿缓存，仅在明确需要时开启）
+      if (config.snapshotRelated && userText) {
+        const rel = await callEngine({ op: 'query', text: userText, k: Math.max(2, Math.min(4, config.snapshotK)) }, 20000).catch(() => null)
+        if (rel && Array.isArray(rel.matches) && rel.matches.length > 0) {
+          lines.push('与本轮相关: ' + rel.matches.slice(0, 4).map((m) => m.id).join(', '))
+        }
       }
       let budget = config.snapshotBudget
       const out = []
+      if (setupState === 'downloading') {
+        out.push('【记忆引擎初始化中】正在后台下载运行时与模型（一次性，约 60MB），完成后自动可用；期间检索可能不可用。')
+      }
       for (const ln of lines) {
         if (ln.length > budget) break
         budget -= ln.length + 1
         out.push(ln)
       }
+      snapshotSig = sig
       snapshot = out.join('\n')
       return
     }
