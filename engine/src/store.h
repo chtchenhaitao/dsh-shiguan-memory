@@ -31,7 +31,10 @@ struct StoredEntry {
 std::string ltm_dir(const std::string& root, const Meta& m);
 // 名称合法性校验（防路径注入）：非空、≤128、仅 [A-Za-z0-9_.-]、不含 ".."
 bool valid_name(const std::string& s);
-// 版本快照：改动前保存旧正文（meta/versions/<id>/<ts>.md，仅保留最近 keep 份）
+// 版本快照：改动前保存旧正文 + 元数据（meta/versions/<id>/<ts>.md + .meta.json，仅保留最近 keep 份）
+bool save_version(const std::string& root, const Meta& m,
+                  const std::string& text, int keep = 3);
+// 兼容旧签名（无元数据时按默认 meta 保存）
 bool save_version(const std::string& root, const std::string& id,
                   const std::string& text, int keep = 3);
 bool write_memory(const std::string& root, const Meta& m, const std::string& text);
