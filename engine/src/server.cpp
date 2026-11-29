@@ -572,7 +572,10 @@ int serve(const std::string& root, const std::string& db_path,
                         std::vector<std::pair<std::string, std::string>> all;
                         for (auto& de : std::filesystem::directory_iterator(std::filesystem::u8path(dir))) {
                             if (!de.is_regular_file()) continue;
-                            all.push_back({de.path().filename().string(), de.path().string()});
+                            std::string fn = de.path().filename().string();
+                            // 只取正文快照（.md），跳过 .meta.json 旁车
+                            if (fn.size() < 4 || fn.compare(fn.size() - 3, 3, ".md") != 0) continue;
+                            all.push_back({fn, de.path().string()});
                         }
                         std::sort(all.begin(), all.end());
                         std::reverse(all.begin(), all.end()); // 新→旧
@@ -614,11 +617,10 @@ int serve(const std::string& root, const std::string& db_path,
                     int found = -1;
                     for (size_t i = 0; i < S.idx.size(); i++)
                         if (S.idx[i].meta.id == id) { found = (int)i; break; }
-                    if (found < 0) resp["error"] = "not found";
-                    else {
+                    if (found >= 0) {
                         // 恢复前先给当前版本留档（可再恢复）
                         size_t ci = (size_t)found;
-                        if (ci < S.texts.size()) save_version(root, id, S.texts[ci]);
+                        if (ci < S.texts.size()) save_version(root, S.idx[found].meta, S.texts[ci]);
                         Meta m = S.idx[found].meta;
                         m.last_read = (int64_t)std::time(nullptr);
                         if (!write_memory(root, m, oldText)) resp["error"] = "write failed";
@@ -632,6 +634,45 @@ int serve(const std::string& root, const std::string& db_path,
                             index_put(db_path, nr);
                             S.mark_dirty();
                             resp["restored"] = id;
+                        }
+                    } else {
+                        // 条目已被删除：用快照元数据「复活」为原 id（撤销删除）
+                        Meta m;
+                        m.id = id;
+                        m.domain = "global";
+                        m.type = "fact";
+                        m.cluster = "global";
+                        m.state = "ltm";
+                        m.importance = 0.5f;
+                        m.created = (int64_t)std::time(nullptr);
+                        m.last_read = m.created;
+                        m.reads = 0;
+                        m.level = 0;
+                        // 读取旁车元数据（若有）
+                        std::string mp = root + "/meta/versions/" + id + "/" + ts + ".meta.json";
+                        std::ifstream mf(std::filesystem::u8path(mp), std::ios::binary);
+                        if (mf) {
+                            try {
+                                json mj = json::parse(std::string((std::istreambuf_iterator<char>(mf)),
+                                                                  std::istreambuf_iterator<char>()));
+                                m.domain = sval(mj, "domain", "global");
+                                m.type = sval(mj, "type", "fact");
+                                m.cluster = sval(mj, "cluster", "global");
+                                m.importance = (float)dval(mj, "importance", 0.5);
+                            } catch (...) { }
+                        }
+                        if (!write_memory(root, m, oldText)) resp["error"] = "write failed";
+                        else {
+                            event_log(db_path, id, "restored",
+                                      "undeleted from version " + ts);
+                            IndexRow nr;
+                            nr.meta = m;
+                            nr.path = ltm_dir(root, m) + "/" + m.id + ".md";
+                            nr.vec = S.emb.embed(S.tok.encode(oldText));
+                            index_put(db_path, nr);
+                            S.mark_dirty();
+                            resp["restored"] = id;
+                            resp["undeleted"] = true;
                         }
                     }
                 }
@@ -651,7 +692,7 @@ int serve(const std::string& root, const std::string& db_path,
                     Meta m = S.idx[found].meta;
                     m.last_read = (int64_t)std::time(nullptr);
                     // 改动前留一份旧版本（最近 3 份可恢复）
-                    if ((size_t)found < S.texts.size()) save_version(root, id, S.texts[found]);
+                    if ((size_t)found < S.texts.size()) save_version(root, m, S.texts[found]);
                     write_memory(root, m, text);
                     event_log(db_path, id, "corrected", "manual edit len=" + std::to_string(text.size()));
                     {
@@ -677,8 +718,9 @@ int serve(const std::string& root, const std::string& db_path,
                 if (found < 0) resp["error"] = "not found";
                 else {
                     std::error_code ec;
-                    // 删除前留一份正文（可从「最近变更」恢复）
-                    if ((size_t)found < S.texts.size()) save_version(root, id, S.texts[found]);
+                    // 删除前留一份正文+元数据（支持删除后复活为原 id）
+                    if ((size_t)found < S.texts.size())
+                        save_version(root, S.idx[found].meta, S.texts[found]);
                     std::filesystem::remove(S.idx[found].path, ec);
                     event_log(db_path, id, "deleted", "manual delete: " + S.idx[found].path);
                     index_remove(db_path, id);
