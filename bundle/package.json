@@ -1,6 +1,6 @@
 {
   "name": "dsh-shiguan-memory",
-  "version": "0.7.1",
+  "version": "0.7.3",
   "type": "module",
   "description": "dsh memory plugin — local C++ probabilistic long-term memory for DeepSeek Harness (dsh-plugin): forgetting-curve compression, semantic clustering, and a memory-trajectory panel. 史官记忆引擎：本地长期记忆、遗忘曲线、语义聚类、可审计轨迹。",
   "license": "MIT",
