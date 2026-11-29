@@ -143,6 +143,7 @@ window.__ModuleLoader__.load({
       const [editText, setEditText] = React.useState(null)
       const [busy, setBusy] = React.useState(false)
       const [notice, setNotice] = React.useState('')
+      const [versions, setVersions] = React.useState([])
 
       const load = React.useCallback(() => {
         Promise.all([
@@ -159,10 +160,14 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         setEditText(null)
         setNotice('')
+        setVersions([])
         if (!focus) return
         apiGet('/api/get?id=' + encodeURIComponent(focus))
           .then((r) => { if (r && r.entry) setEditText(r.entry.text ?? '') })
           .catch(() => setEditText(''))
+        apiGet('/api/versions?id=' + encodeURIComponent(focus))
+          .then((r) => setVersions(Array.isArray(r?.versions) ? r.versions : []))
+          .catch(() => setVersions([]))
       }, [focus])
 
       if (error) {
@@ -307,6 +312,26 @@ window.__ModuleLoader__.load({
             h('button', { onClick: () => doPin(0.25), disabled: busy, style: { padding: '4px 10px' } }, '降低重要性'),
             h('button', { onClick: doDelete, disabled: busy, style: { padding: '4px 10px', color: '#c0392b' } }, '🗑 删除记忆')),
           notice ? h('div', { style: { fontSize: 12, marginBottom: 8, color: 'var(--dsw-alias-text-secondary)' } }, notice) : null,
+          h('div', { style: { fontSize: 13, fontWeight: 600, marginBottom: 6 } }, '最近变更（可恢复）'),
+          versions.length === 0
+            ? h('div', { style: { color: 'var(--dsw-alias-text-tertiary)', fontSize: 12, marginBottom: 10 } }, '暂无历史版本（修改或覆盖后自动留存最近 3 份）')
+            : h('div', { style: { marginBottom: 12 } },
+              versions.map((v) => h('div', {
+                key: v.ts,
+                style: { display: 'flex', gap: 8, alignItems: 'center', padding: '6px 0', borderBottom: '1px solid var(--dsw-alias-divider)' },
+              },
+              h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-text-tertiary)', flexShrink: 0 } }, String(v.ts).slice(0, 10)),
+              h('span', { style: { flex: 1, fontSize: 12, color: 'var(--dsw-alias-text-secondary)', wordBreak: 'break-all' } }, (v.preview || '').slice(0, 60)),
+              h('button', {
+                onClick: async () => {
+                  if (!window.confirm('恢复到这个版本？当前内容会先留存为新版本。')) return
+                  setBusy(true); setNotice('')
+                  try { await apiPost('/api/restore', { id: focus, ts: v.ts }); setNotice('已恢复到该版本'); load() }
+                  catch (e) { setNotice('恢复失败: ' + e.message) }
+                  setBusy(false)
+                },
+                style: { padding: '2px 10px', fontSize: 12, flexShrink: 0 },
+              }, '恢复')))),
           h('div', { style: { fontSize: 13, fontWeight: 600, marginBottom: 6 } }, '变更轨迹（全程可审计）'),
           evs.length === 0 ? h('div', { style: { color: 'var(--dsw-alias-text-tertiary)' } }, '暂无轨迹') :
             h('div', {},
