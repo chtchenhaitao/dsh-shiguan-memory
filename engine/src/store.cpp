@@ -36,37 +36,62 @@ bool valid_name(const std::string& s) {
     return true;
 }
 
-bool save_version(const std::string& root, const std::string& id,
+bool save_version(const std::string& root, const Meta& m,
                   const std::string& text, int keep) {
     try {
-        if (!valid_name(id) || text.empty()) return false;
-        std::string dir = root + "/meta/versions/" + id;
+        if (!valid_name(m.id) || text.empty()) return false;
+        std::string dir = root + "/meta/versions/" + m.id;
         fs::create_directories(fs::u8path(dir));
         int64_t ts = (int64_t)std::time(nullptr);
-        // 同秒多次改动：追加序号避免覆盖
-        std::string path = dir + "/" + std::to_string(ts) + ".md";
-        for (int n = 1; fs::exists(fs::u8path(path)) && n < 100; n++)
-            path = dir + "/" + std::to_string(ts) + "_" + std::to_string(n) + ".md";
-        std::ofstream f(fs::u8path(path), std::ios::binary);
+        std::string base = std::to_string(ts);
+        for (int n = 1; fs::exists(fs::u8path(dir + "/" + base + ".md")) && n < 100; n++)
+            base = std::to_string(ts) + "_" + std::to_string(n);
+        std::ofstream f(fs::u8path(dir + "/" + base + ".md"), std::ios::binary);
         if (!f) return false;
         f << text;
         f.close();
-        // 只保留最近 keep 份（按文件名时间戳排序）
-        std::vector<std::pair<std::string, std::string>> all; // name -> path
+        // 元数据旁车：删除后也能按原样复活（domain/type/importance/cluster）
+        std::ofstream mf(fs::u8path(dir + "/" + base + ".meta.json"), std::ios::binary);
+        if (mf) {
+            mf << "{"
+               << "\"id\":\"" << m.id << "\","
+               << "\"domain\":\"" << m.domain << "\","
+               << "\"type\":\"" << m.type << "\","
+               << "\"cluster\":\"" << m.cluster << "\","
+               << "\"importance\":" << m.importance << ","
+               << "\"created\":" << m.created << ","
+               << "\"reads\":" << m.reads << ","
+               << "\"level\":" << m.level
+               << "}";
+            mf.close();
+        }
+        // 只保留最近 keep 份（.md + .meta.json 成对清理）
+        std::vector<std::string> bodies;
         for (auto& de : fs::directory_iterator(fs::u8path(dir))) {
             if (!de.is_regular_file()) continue;
-            all.push_back({de.path().filename().string(), de.path().string()});
+            std::string fn = de.path().filename().string();
+            if (fn.size() > 3 && fn.substr(fn.size() - 3) == ".md") bodies.push_back(fn.substr(0, fn.size() - 3));
         }
-        std::sort(all.begin(), all.end());
-        if ((int)all.size() > keep) {
-            int drop = (int)all.size() - keep;
+        std::sort(bodies.begin(), bodies.end());
+        if ((int)bodies.size() > keep) {
+            int drop = (int)bodies.size() - keep;
             for (int i = 0; i < drop; i++) {
                 std::error_code ec;
-                fs::remove(fs::u8path(all[i].second), ec);
+                fs::remove(fs::u8path(dir + "/" + bodies[i] + ".md"), ec);
+                fs::remove(fs::u8path(dir + "/" + bodies[i] + ".meta.json"), ec);
             }
         }
         return true;
     } catch (...) { return false; }
+}
+
+bool save_version(const std::string& root, const std::string& id,
+                  const std::string& text, int keep) {
+    Meta m;
+    m.id = id;
+    m.domain = "global";
+    m.type = "fact";
+    return save_version(root, m, text, keep);
 }
 
 bool write_memory(const std::string& root, const Meta& m, const std::string& text) {
