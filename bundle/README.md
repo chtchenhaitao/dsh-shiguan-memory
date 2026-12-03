@@ -63,3 +63,10 @@ keywords for registry compatibility checks.
 ## License
 
 [MIT](./LICENSE)
+## 安全 / Security
+
+- 全部本地运行：数据只写 `%USERPROFILE%\.dsh\shiguan-memory`（或配置的 root），无任何外部上报。
+- **宿主身份校验**：插件每次启动生成随机令牌，仅回环地址可领取（`GET /shiguan/api/host`）；所有记忆读取/修改/删除接口必须携带 `x-shiguan-token`，否则 401。
+- **同源校验（CSRF）**：写接口要求 `application/json` 且 Origin 与 Host 一致（桌面端无 Origin 场景按 Sec-Fetch-Site 判定）。
+- **导入路径白名单**：`mem_migrate` / `importjson` 仅接受用户目录 / TEMP / 记忆库内的 `.md/.txt/.json/.jsonl` 文件（≤64MB），版本恢复的时间戳仅允许数字与下划线（防路径穿越）。
+- 14B 网页侧（8100）CORS 仅同源放行，任意网站无法跨域读取记忆。
