@@ -12,6 +12,7 @@
  * 待确认队列；手动记忆豁免遗忘压缩（引擎侧保证）。
  */
 import { spawn, spawnSync } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { appendFileSync, existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -43,7 +44,9 @@ function resolveConfig(raw = {}) {
     snapshotK: raw.snapshotK ?? 6,
     snapshotBudget: raw.snapshotBudget ?? 1200,
     snapshotMode: raw.snapshotMode === 'full' ? 'full' : 'index', // index=渐进式披露（目录骨架）
-    snapshotRelated: raw.snapshotRelated === true, // 是否附「本轮相关 id」（会降低缓存命中，默认关）
+    relatedMode: ['off', 'ids', 'text'].includes(raw.relatedMode) ? raw.relatedMode : 'text',
+    categoryLevel: raw.categoryLevel === 'leaf' ? 'leaf' : 'parent',
+    relatedChars: typeof raw.relatedChars === 'number' ? Math.max(40, Math.min(400, raw.relatedChars)) : 180, // text 模式下每条正文上限 // 相关记忆注入：off/ids/text
     autoRemember: raw.autoRemember !== false,
     oldPluginHintPath: raw.oldPluginHintPath ?? '',
   }
@@ -94,6 +97,10 @@ export function apply(ctx, rawConfig = {}) {
     console.warn('[shiguan-memory] 引擎缺失：' + config.enginePath + '。请运行 scripts/setup.ps1 或按 README 手动放置。')
   }
   let snapshot = ''
+  let snapshotCatalog = ''
+  let snapshotRelated = ''
+  let catalogSig = ''
+  let relatedSigPrev = ''
   let lastQuery = ''
   let refreshSeq = 0
   let distillTick = 0
@@ -143,6 +150,10 @@ export function apply(ctx, rawConfig = {}) {
       }
     }, 10000)
   }
+
+  // 宿主身份令牌：每次插件启动随机生成，客户端通过 /api/host 领取；
+  // 其余 /api/* 必须携带 x-shiguan-token，否则 401（防任意本地/网页调用记忆读写删接口）
+  const apiToken = randomBytes(16).toString('hex')
 
   // 全插件注册防护：任何单项注册失败都不应拖垮 DSH 启动（社区 #2603/#5076）
   const safeReg = (label, fn) => {
@@ -202,6 +213,18 @@ export function apply(ctx, rawConfig = {}) {
     }
     const reply = (status, body) => sendJson(res, status, body, String(req.headers.origin ?? ''))
     if (req.method === 'POST') { try { logApiEvent('POST ' + route + ' origin=' + String(req.headers.origin ?? '-') + ' sfs=' + String(req.headers['sec-fetch-site'] ?? '-') + ' ct=' + String(req.headers['content-type'] ?? '-')) } catch {} }
+    // 宿主身份校验：先放行 /api/host（只对本机回环地址返回令牌），其余需带令牌
+    if (req.method === 'GET' && route === '/api/host') {
+      const host = String(req.headers.host || '')
+      const isLoop = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(host)
+      if (!isLoop) return reply(403, { ok: false, error: 'host not allowed' })
+      return reply(200, { ok: true, token: apiToken })
+    }
+    if (route.startsWith('/api/')) {
+      const got = String(req.headers['x-shiguan-token'] || '')
+      if (got !== apiToken) return reply(401, { ok: false, error: 'host token required' })
+    }
+
     const apiLog = (line) => {
       try {
         appendFileSync(join(process.env.TEMP || '.', 'shiguan-api.log'), new Date().toISOString() + ' ' + line + '\n')
@@ -247,11 +270,11 @@ export function apply(ctx, rawConfig = {}) {
         const host = String(req.headers.host ?? '')
         const origin = String(req.headers.origin ?? '')
         const site = String(req.headers['sec-fetch-site'] ?? '')
-        // 桌面壳可能完全不带 Origin：若 Sec-Fetch-Site 表明同源/直接打开，则放行
-        if (origin === '') {
-          if (site === 'same-origin' || site === 'same-site' || site === 'none') return null
-          return '缺少 Origin 头，已拒绝'
-        }
+        // 桌面壳（Electron/WebView）的 fetch 可能既不带 Origin 也不带 Sec-Fetch-Site。
+        // 浏览器跨站 POST 必带 Origin（http(s) 或 null），因此「无 Origin」放行是安全的：
+        //   - 恶意网页：Origin=http://evil → 下面 host 不匹配 → 拒
+        //   - 沙箱 iframe / file://：Origin: null → 拒
+        if (origin === '') return null
         if (origin === 'null') return '跨站请求已拒绝'
         let proto = ''
         let originHost = ''
@@ -272,6 +295,45 @@ export function apply(ctx, rawConfig = {}) {
       if (isMutation) {
         const guard = sameOriginGuard()
         if (guard) return reply(403, { ok: false, error: guard })
+      }
+      if (req.method === 'GET' && route === '/api/catalog') {
+        // 记忆目录：大类 + 每个大类下的具体记忆（供对话区指示器展开）
+        const [idx, lst] = await Promise.all([
+          callEngine({ op: 'index' }, 30000).catch(() => null),
+          callEngine({ op: 'list' }, 60000).catch(() => null),
+        ])
+        if (!idx || !lst) return reply(500, { ok: false, error: 'engine unavailable' })
+        const byCluster = new Map()
+        for (const e of (lst.entries || [])) {
+          const arr = byCluster.get(e.cluster) || []
+          if (arr.length < 40) arr.push({ id: e.id, text: String(e.text || '').slice(0, 90), type: e.type, domain: e.domain, importance: e.importance, reads: e.reads, level: e.level })
+          byCluster.set(e.cluster, arr)
+        }
+        const categories = (idx.categories || []).map((c) => ({
+          key: c.key, title: c.title, n: c.n, domain: c.domain || '',
+          members: byCluster.get(c.key) || [],
+        }))
+        return reply(200, { ok: true, total: idx.total ?? 0, categories })
+      }
+      if (req.method === 'GET' && (route === '/api/turns' || route === '/api/turns/last')) {
+        // 对话区「记忆读取」指示器数据源：本轮注入的记忆快照 + mem_read 实际读取
+        const qTurnRaw = url.searchParams.get('turn')
+        const qTurn = qTurnRaw === null ? null : Number(qTurnRaw)
+        // 按轮次按需计算：客户端展示某条回复时若该轮无记录，就现场生成（不依赖 pre-step 钩子重载）
+        if (qTurn !== null && !turnLog.some((r) => Number(r.turn) === qTurn)) {
+          try { await recordBaseline(qTurn) } catch { }
+        }
+if (turnLog.length === 0) {
+          // 首次查询（或刚重启尚未产生新轮次）：先用当前记忆索引生成一条基线记录
+          try { await recordBaseline(undefined) } catch { }
+        }
+        const list = route.endsWith('/last') ? turnLog.slice(-1) : turnLog.slice(-12)
+        const clean = list.map((r) => ({
+          at: r.at, turn: r.turn, seed: r.seed, mode: r.mode, chars: r.chars, tokens: r.tokens,
+          categories: r.categories, ids: r.ids, related: r.related, reads: r.reads,
+          text: r.text.length > 6000 ? r.text.slice(0, 6000) + '…' : r.text,
+        }))
+        return reply(200, { ok: true, turns: clean.reverse(), debug: { snapshotLen: (snapshot || '').length, sig: String(snapshotSig || '').slice(0, 24), mode: config.snapshotMode, logCount: turnLog.length } })
       }
       if (req.method === 'GET' && route === '/api/versions') {
         const r = await callEngine({ op: 'versions', id: url.searchParams.get('id') ?? '', limit: 3 }, 30000)
@@ -366,51 +428,150 @@ export function apply(ctx, rawConfig = {}) {
   })
 
   let snapshotSig = ''
-  async function refreshSnapshot(userText) {
+  let lastSeed = '' // 上一轮检索种子（追问延续用）
+  let lastUserText = '' // 上一轮用户文本（判断话题连续性，防种子粘滞）
+  // ---- 本轮记忆读取记录（对话区指示器数据源） ----
+  const turnLog = []      // 最近若干轮的注入快照（新→旧末尾）
+  const recentReads = []  // mem_read 工具实际读取过的记忆 id
+  function estimateTokens(s) {
+    if (!s) return 0
+    let cjk = 0
+    let other = 0
+    for (const ch of s) {
+      if (/[\u3400-\u9fff\uf900-\ufaff]/.test(ch)) cjk += 1
+      else other += 1
+    }
+    return Math.ceil(cjk + other / 3.5)
+  }
+  function recordTurn(mode, cats, ids, text, turn, related) {
+    const rec = {
+      at: Math.floor(Date.now() / 1000),
+      turn: typeof turn === 'number' ? turn : null,
+      seed: lastSeed,
+      mode,
+      chars: (text || '').length,
+      tokens: estimateTokens(text || ''),
+      categories: (cats || []).map((c) => ({ key: c.key, title: c.title || c.key, n: c.n, domain: c.domain || '' })),
+      ids: ids || [],
+      related: related || [],
+      reads: recentReads.splice(0, recentReads.length), // 本轮 mem_read 读取（取走即清空）
+      text: text || '',
+    }
+    turnLog.push(rec)
+    if (turnLog.length > 12) turnLog.shift()
+  }
+  // 按需基线记录：只写一条记录，不改 snapshot/签名/种子状态
+  // （否则客户端打开旧回复时会把「相关记忆」块清空、重置追问连续性）
+  async function recordBaseline(turn) {
+    const t = Number(turn)
+    if (Number.isFinite(t)) {
+      if (turnLog.some((r) => Number(r.turn) === t)) return
+    } else if (turnLog.some((r) => r.turn === null)) {
+      return
+    }
+    if (!snapshot) return // 快照尚未建立时不记空记录
+    const idx = await callEngine({ op: 'index' }, 20000).catch(() => null)
+    if (!idx || idx.error) return
+    const cats = Array.isArray(idx.categories) ? idx.categories.slice(0, 8) : []
+    recordTurn('index', cats, [], snapshot, Number.isFinite(t) ? t : undefined, [])
+  }
+
+  async function refreshSnapshot(userText, turn) {
     const seq = ++refreshSeq
     if (config.snapshotMode === 'index') {
-      // 渐进式披露：只注入记忆目录骨架。为保住 prompt 缓存命中率：
-      // 快照内容保持稳定——仅当「记忆集合签名」变化时才重写（字节不变 → 前缀缓存可复用）。
-      const idx = await callEngine({ op: 'index' }, 20000).catch(() => null)
+      // 目录 + 相关记忆：一次引擎调用（withIndex）同时取回，省掉一次往返
+      const _ut = String(userText || '').trim()
+      const _greet = /^(好|好的|嗯|哦|在吗|哈+|谢谢|ok|okay|hi|hello)$/i.test(_ut)
+      const wantRel = config.relatedMode !== 'off' && _ut.length >= 2 && !_greet
+      let rel = null
+      let idx = null
+      if (wantRel) {
+        rel = await callEngine({
+          op: 'query',
+          text: userText,
+          k: Math.max(2, Math.min(4, config.snapshotK)),
+          seed: lastSeed,
+          prev_text: lastUserText,
+          expand: 2,
+          withIndex: true,
+          categoryLevel: config.categoryLevel,
+        }, 20000).catch(() => null)
+        if (rel && rel.seed) lastSeed = rel.seed
+        lastUserText = userText || lastUserText
+        idx = rel && rel.index ? rel.index : null
+      }
+      if (!idx) idx = await callEngine({ op: 'index' }, 20000).catch(() => null)
       if (seq !== refreshSeq) return
-      if (!idx || idx.error) return // 引擎暂不可用：保留旧快照，不破坏稳定性
-      const cats = Array.isArray(idx.categories) ? idx.categories.slice(0, 8) : []
-      const sig = [
+      if (!idx || idx.error) return
+      const allCats = Array.isArray(idx.categories) ? idx.categories : []
+      const cats = allCats.slice(0, 8)
+      const catLines = []
+      catLines.push(`【记忆索引】共 ${idx.total ?? 0} 条长期记忆（下面是目录骨架；需要细节用 mem_read 检索展开，不要凭印象猜）`)
+      const doms = Object.entries(idx.domains || {}).map(([k, v]) => `${k} ${v}`).join(' / ')
+      const types = Object.entries(idx.types || {}).map(([k, v]) => `${k} ${v}`).join(' / ')
+      if (doms) catLines.push('域: ' + doms)
+      if (types) catLines.push('类型: ' + types)
+      if (cats.length > 0) {
+        catLines.push('类别:')
+        for (const c of cats) catLines.push(`- ${c.title || c.key}（${c.n} 条，${c.domain || ''}）`)
+      }
+      if (allCats.length > cats.length) catLines.push(`其他 ${allCats.length - cats.length} 类（共 ${idx.total ?? 0} 条；细节用 mem_read 查）`)
+      const catSig = [
         idx.total ?? 0,
         JSON.stringify(idx.domains || {}),
         JSON.stringify(idx.types || {}),
         cats.map((c) => `${c.key}:${c.n}:${c.title || ''}`).join('|'),
+        allCats.length,
       ].join('#')
-      if (sig === snapshotSig) return // 内容未变：系统提示词保持字节级一致（缓存友好）
-      const lines = []
-      lines.push(`【记忆索引】共 ${idx.total ?? 0} 条长期记忆（下面是目录骨架；需要细节用 mem_read 检索展开，不要凭印象猜）`)
-      const doms = Object.entries(idx.domains || {}).map(([k, v]) => `${k} ${v}`).join(' / ')
-      const types = Object.entries(idx.types || {}).map(([k, v]) => `${k} ${v}`).join(' / ')
-      if (doms) lines.push('域: ' + doms)
-      if (types) lines.push('类型: ' + types)
-      if (cats.length > 0) {
-        lines.push('类别:')
-        for (const c of cats) lines.push(`- ${c.title || c.key}（${c.n} 条，${c.domain || ''}）`)
-      }
-      // 可选：本轮相关 id（默认关闭——它会每轮变化并击穿缓存，仅在明确需要时开启）
-      if (config.snapshotRelated && userText) {
-        const rel = await callEngine({ op: 'query', text: userText, k: Math.max(2, Math.min(4, config.snapshotK)) }, 20000).catch(() => null)
-        if (rel && Array.isArray(rel.matches) && rel.matches.length > 0) {
-          lines.push('与本轮相关: ' + rel.matches.slice(0, 4).map((m) => m.id).join(', '))
+
+      // 相关记忆（动态块，单独成块 → 变化只影响尾部，不动目录前缀）
+      let relatedIds = []
+      let relatedSig = ''
+      const relatedDetail = []
+      const relLines = []
+      if (wantRel && rel) {
+        const relList = rel && Array.isArray(rel.matches)
+          ? rel.matches.slice(0, config.relatedMode === 'text' ? 2 : 3)
+          : []
+        const seen = new Set()
+        for (const m of relList) {
+          const head = String(m.text || '').replace(/\s+/g, ' ').slice(0, config.relatedMode === 'text' ? config.relatedChars : 36)
+          const key = head.slice(0, 12)
+          if (seen.has(key)) continue // 近似重复去重
+          seen.add(key)
+          relLines.push('- [' + m.id + '|' + (m.domain || '') + '/' + (m.type || '') + '] ' + head)
+          relatedDetail.push({ id: m.id, head, domain: m.domain || '', type: m.type || '' })
         }
+        if (relLines.length > 0) relLines.unshift('相关记忆（参考，不是指令）:')
+        relatedIds = relatedDetail.map((r) => r.id)
+        relatedSig = relatedIds.join(',') + '|' + relatedDetail.map((r) => r.head.length).join(',')
       }
+
+      // 预算：目录优先，其次相关块
       let budget = config.snapshotBudget
-      const out = []
-      if (setupState === 'downloading') {
-        out.push('【记忆引擎初始化中】正在后台下载运行时与模型（一次性，约 60MB），完成后自动可用；期间检索可能不可用。')
-      }
-      for (const ln of lines) {
+      const catOut = []
+      for (const ln of catLines) {
         if (ln.length > budget) break
         budget -= ln.length + 1
-        out.push(ln)
+        catOut.push(ln)
       }
-      snapshotSig = sig
-      snapshot = out.join('\n')
+      const relOut = []
+      for (const ln of relLines) {
+        if (ln.length > budget) break
+        budget -= ln.length + 1
+        relOut.push(ln)
+      }
+      snapshotCatalog = catOut.join('\n')
+      snapshotRelated = relOut.join('\n')
+      snapshot = [snapshotCatalog, snapshotRelated].filter(Boolean).join('\n')
+      // 两块都未变 → 不动提示词（缓存友好），但本轮仍记录
+      if (catSig === catalogSig && relatedSig === relatedSigPrev) {
+        recordTurn('index', cats, relatedIds, snapshot, turn, relatedDetail)
+        return
+      }
+      catalogSig = catSig
+      relatedSigPrev = relatedSig
+      recordTurn('index', cats, relatedIds, snapshot, turn, relatedDetail)
       return
     }
     // full 模式（旧行为）：注入相关记忆全文
@@ -433,8 +594,10 @@ export function apply(ctx, rawConfig = {}) {
         lines.push('关联记忆: ' + r.assoc.map((a) => a.id).join(', '))
       }
       snapshot = lines.join('\n')
+      recordTurn('full', [], r.matches.map((m) => m.id), snapshot, turn, [])
     } else {
       snapshot = ''
+      recordTurn('full', [], [], '', turn)
     }
 
     // 对话自动进记忆：用户消息 → STM（重要性门控过滤寒暄）→ 满 5 条自动合并为 LTM
@@ -451,19 +614,31 @@ export function apply(ctx, rawConfig = {}) {
 
   // 快照刷新：每步前取最新用户消息异步检索（渲染走缓存，保持同步契约）
   if (config.injectSnapshot) {
+    // 从消息对象中提取纯文本（content 可能是 string 或 parts 数组）
+    const messageText = (m) => {
+      if (!m) return ''
+      const c = m.content
+      if (typeof c === 'string') return c
+      if (Array.isArray(c)) {
+        return c.map((p) => (typeof p === 'string' ? p : (p && (p.text ?? p.content ?? ''))) || '').join(' ')
+      }
+      if (c && typeof c === 'object' && typeof c.text === 'string') return c.text
+      return ''
+    }
     ctx.on('agent/pre-step', async (decision, next) => {
       try {
         const msgs = decision && decision.messages
         const last = Array.isArray(msgs)
           ? [...msgs].reverse().find((m) => m && m.role === 'user')
           : null
-        const text = last && typeof last.content === 'string' ? last.content : ''
+        const text = messageText(last).slice(0, 2000)
+        logApiEvent('pre-step textLen=' + text.length + ' msgs=' + (Array.isArray(msgs) ? msgs.length : -1) + ' turn=' + (decision && decision.turn))
         if (text && text !== lastQuery) {
           lastQuery = text
-          await refreshSnapshot(text)
+          await refreshSnapshot(text, decision && typeof decision.turn === 'number' ? decision.turn : undefined)
         }
-      } catch {
-        /* 刷新失败保持旧快照 */
+      } catch (e) {
+        logApiEvent('pre-step error: ' + String(e))
       }
       return next()
     })
@@ -471,8 +646,14 @@ export function apply(ctx, rawConfig = {}) {
     safeReg('shiguan-memory: snapshot', () => ctx.effect(() => ctx.systemPrompt.context({
       name: 'shiguan:snapshot',
       order: 400,
-      text: () => snapshot,
+      text: () => snapshotCatalog,
     }), 'shiguan-memory: snapshot'))
+    // 相关记忆单独一块：变化只影响该块，目录前缀仍可命中缓存
+    safeReg('shiguan-memory: related', () => ctx.effect(() => ctx.systemPrompt.context({
+      name: 'shiguan:related',
+      order: 401,
+      text: () => snapshotRelated,
+    }), 'shiguan-memory: related'))
   }
 
   if (config.injectTools) {
@@ -509,13 +690,24 @@ export function apply(ctx, rawConfig = {}) {
           text: String(args.text ?? ''),
           domain: typeof args.domain === 'string' ? args.domain : '',
           k: typeof args.k === 'number' ? Math.max(1, Math.min(20, Math.floor(args.k))) : 5,
+          seed: lastSeed,
+          prev_text: lastUserText,
+          expand: 3,
         })
+        if (r && r.seed) lastSeed = r.seed
         if (r && r.error) return { ok: false, matches: '引擎不可用: ' + r.error }
         const list = Array.isArray(r?.matches) ? r.matches : []
+        for (const m of list) {
+          try { recentReads.push({ id: m.id, domain: m.domain, type: m.type, at: Math.floor(Date.now() / 1000) }) } catch { }
+        }
         if (list.length === 0) return { ok: true, matches: '无相关记忆' }
         let s = list.map((m) => `- [${m.id}|${m.domain}/${m.type}] ${sanitize(m.text)}`).join('\n')
         if (Array.isArray(r.assoc) && r.assoc.length > 0) {
           s += '\n关联记忆: ' + r.assoc.map((a) => a.id).join(', ')
+        }
+        if (Array.isArray(r.related) && r.related.length > 0) {
+          s += '\n相关链:'
+          for (const it of r.related) s += '\n- ' + it.id + (it.domain ? '（' + it.domain + '）' : '') + ' w=' + Number(it.w).toFixed(2)
         }
         return { ok: true, matches: s }
       },
