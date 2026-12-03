@@ -107,8 +107,26 @@ bool stm_load(const std::string& root, const std::string& domain,
     return true;
 }
 
+// UTF-8 安全且句读优先的截断：不切断多字节字符，尽量停在句末，超长补省略号
 static std::string truncate(const std::string& s, size_t n) {
-    return s.size() <= n ? s : s.substr(0, n) + "…";
+    if (s.size() <= n) return s;
+    size_t cut = n;
+    while (cut > 0 && ((unsigned char)s[cut] & 0xC0) == 0x80) cut--; // 回退到码点边界
+    // 在 [n/2, cut] 范围内找最后一个句读
+    static const char* stops[] = {"。", "！", "？", "；", "\n"};
+    size_t best = std::string::npos;
+    for (const char* sp : stops) {
+        size_t p = s.rfind(sp, cut);
+        if (p != std::string::npos && p + 2 > n / 2 && (best == std::string::npos || p > best)) best = p + sp ? p : p;
+    }
+    // 简化：找最后一次出现的任一终止符，优先取靠后的
+    size_t lastStop = std::string::npos;
+    for (const char* sp : stops) {
+        size_t p = s.rfind(sp, cut);
+        if (p != std::string::npos && (lastStop == std::string::npos || p > lastStop)) lastStop = p + 1;
+    }
+    if (lastStop != std::string::npos && lastStop >= n / 3) return s.substr(0, lastStop + 1);
+    return s.substr(0, cut) + "…";
 }
 
 int consolidate_stm(const std::string& root, const std::string& db_path,
