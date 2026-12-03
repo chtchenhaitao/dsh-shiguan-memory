@@ -12,11 +12,18 @@
  * 待确认队列；手动记忆豁免遗忘压缩（引擎侧保证）。
  */
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { appendFileSync, existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { EngineClient } from './lib/engine-client.js'
+
+function logApiEvent(line) {
+  try {
+    appendFileSync(join(process.env.TEMP || '.', 'shiguan-api.log'), new Date().toISOString() + ' ' + line + '\n')
+  } catch { }
+}
+
 
 export const name = 'shiguan-memory'
 
@@ -168,19 +175,38 @@ export function apply(ctx, rawConfig = {}) {
 
   // ---- Web API（记忆变更轨迹可视化数据面；无 webServer 的面静默降级） ----
   // ---- Web API（记忆变更轨迹可视化数据面；无 webServer 的面静默降级） ----
-  const sendJson = (res, status, body) => {
+  const sendJson = (res, status, body, origin) => {
     const data = Buffer.from(JSON.stringify(body), 'utf8')
-    res.writeHead(status, {
+    const headers = {
       'content-type': 'application/json; charset=utf-8',
       'content-length': data.length,
       'cache-control': 'no-store',
-    })
+    }
+    if (origin) headers['access-control-allow-origin'] = origin
+    res.writeHead(status, headers)
     res.end(data)
   }
   const apiHandler = async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://localhost')
     // 兼容多注册前缀：去掉已注册的基路径后按 /api/* 匹配
     const route = url.pathname.replace(/^\/(shiguan|shiguan-mem|shiguan-api)/, '')
+    // 预检（跨源 POST 会先发 OPTIONS）：桌面端 GUI 可能以自定义 scheme 加载页面
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, {
+        'access-control-allow-origin': String(req.headers.origin ?? '*'),
+        'access-control-allow-methods': 'GET, POST, OPTIONS',
+        'access-control-allow-headers': 'content-type',
+        'access-control-max-age': '600',
+      })
+      return res.end()
+    }
+    const reply = (status, body) => sendJson(res, status, body, String(req.headers.origin ?? ''))
+    if (req.method === 'POST') { try { logApiEvent('POST ' + route + ' origin=' + String(req.headers.origin ?? '-') + ' sfs=' + String(req.headers['sec-fetch-site'] ?? '-') + ' ct=' + String(req.headers['content-type'] ?? '-')) } catch {} }
+    const apiLog = (line) => {
+      try {
+        appendFileSync(join(process.env.TEMP || '.', 'shiguan-api.log'), new Date().toISOString() + ' ' + line + '\n')
+      } catch { }
+    }
     try {
       if (req.method === 'GET' && route === '/api/history') {
         const r = await callEngine({
@@ -188,13 +214,13 @@ export function apply(ctx, rawConfig = {}) {
           id: url.searchParams.get('id') ?? '',
           limit: Number(url.searchParams.get('limit') ?? 500),
         }, 30000)
-        if (r && r.error) return sendJson(res, 500, { ok: false, error: r.error })
-        return sendJson(res, 200, { ok: true, events: r?.events ?? [] })
+        if (r && r.error) return reply(500, { ok: false, error: r.error })
+        return reply(200, { ok: true, events: r?.events ?? [] })
       }
       if (req.method === 'GET' && route === '/api/entries') {
         const r = await callEngine({ op: 'list' }, 30000)
-        if (r && r.error) return sendJson(res, 500, { ok: false, error: r.error })
-        return sendJson(res, 200, { ok: true, entries: r?.entries ?? [] })
+        if (r && r.error) return reply(500, { ok: false, error: r.error })
+        return reply(200, { ok: true, entries: r?.entries ?? [] })
       }
       // 修正 / 删除 / 置顶（可审计操作）：面板与工具共用
       // body 读取：流式 async 迭代（对齐 dsh-memory-evolve 实现；req.on 在本宿主不可靠）
@@ -213,48 +239,60 @@ export function apply(ctx, rawConfig = {}) {
           throw new Error('invalid JSON body: ' + JSON.stringify(raw.slice(0, 80)))
         }
       }
-      // 同源校验（防 CSRF）：精确 application/json + Origin 必须存在且与 Host 一致
+      // 同源校验（防 CSRF）：精确 application/json；网页来源必须与 Host 一致，
+      // 桌面应用自定义 scheme（file:/dsh:/app: 等）放行（服务仅绑定 127.0.0.1）。
       const sameOriginGuard = () => {
         const ct = String(req.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase()
         if (ct !== 'application/json') return '请求必须为 application/json'
         const host = String(req.headers.host ?? '')
         const origin = String(req.headers.origin ?? '')
-        if (origin === '') return '缺少 Origin 头，已拒绝'
+        const site = String(req.headers['sec-fetch-site'] ?? '')
+        // 桌面壳可能完全不带 Origin：若 Sec-Fetch-Site 表明同源/直接打开，则放行
+        if (origin === '') {
+          if (site === 'same-origin' || site === 'same-site' || site === 'none') return null
+          return '缺少 Origin 头，已拒绝'
+        }
+        if (origin === 'null') return '跨站请求已拒绝'
+        let proto = ''
         let originHost = ''
         try {
-          originHost = new URL(origin).host
+          const u = new URL(origin)
+          proto = u.protocol
+          originHost = u.host
         } catch {
           return '跨站请求已拒绝'
         }
+        // 本地桌面应用的私有 scheme：放行
+        if (proto !== 'http:' && proto !== 'https:') return null
         if (originHost !== host) return '跨站请求已拒绝'
         return null
       }
       const isMutation = req.method === 'POST' &&
-        (route === '/api/correct' || route === '/api/delete' || route === '/api/pin' || route === '/api/importjson')
+        (route === '/api/correct' || route === '/api/delete' || route === '/api/pin' || route === '/api/importjson' || route === '/api/restore')
       if (isMutation) {
         const guard = sameOriginGuard()
-        if (guard) return sendJson(res, 403, { ok: false, error: guard })
+        if (guard) return reply(403, { ok: false, error: guard })
       }
       if (req.method === 'GET' && route === '/api/versions') {
         const r = await callEngine({ op: 'versions', id: url.searchParams.get('id') ?? '', limit: 3 }, 30000)
-        if (r && r.error) return sendJson(res, 500, { ok: false, error: r.error })
-        return sendJson(res, 200, { ok: true, versions: r?.versions ?? [] })
+        if (r && r.error) return reply(500, { ok: false, error: r.error })
+        return reply(200, { ok: true, versions: r?.versions ?? [] })
       }
       if (req.method === 'POST' && route === '/api/restore') {
         const b = await readBody()
         const r = await callEngine({ op: 'restore', id: String(b.id ?? ''), ts: String(b.ts ?? '') }, 60000)
-        if (r && r.error) return sendJson(res, 500, { ok: false, error: r.error })
-        return sendJson(res, 200, { ok: true })
+        if (r && r.error) return reply(500, { ok: false, error: r.error })
+        return reply(200, { ok: true })
       }
       if (req.method === 'GET' && route === '/api/get') {
         const r = await callEngine({ op: 'get', id: url.searchParams.get('id') ?? '' }, 30000)
-        if (r && r.error) return sendJson(res, 500, { ok: false, error: r.error })
-        return sendJson(res, 200, { ok: true, entry: r })
+        if (r && r.error) return reply(500, { ok: false, error: r.error })
+        return reply(200, { ok: true, entry: r })
       }
       if (req.method === 'GET' && route === '/api/export') {
         const format = url.searchParams.get('format') === 'md' ? 'md' : 'jsonl'
         const r = await callEngine({ op: 'export', format }, 120000)
-        if (r && r.error) return sendJson(res, 500, { ok: false, error: r.error })
+        if (r && r.error) return reply(500, { ok: false, error: r.error })
         try {
           const data = Buffer.from(await import('node:fs').then((m) => m.promises.readFile(r.path)))
           res.writeHead(200, {
@@ -265,37 +303,39 @@ export function apply(ctx, rawConfig = {}) {
           })
           res.end(data)
         } catch (e) {
-          return sendJson(res, 500, { ok: false, error: String(e) })
+          return reply(500, { ok: false, error: String(e) })
         }
         return
       }
       if (req.method === 'POST' && route === '/api/importjson') {
         const b = await readBody()
         const r = await callEngine({ op: 'importjson', file: String(b.file ?? '') }, 300000)
-        if (r && r.error) return sendJson(res, 500, { ok: false, error: r.error })
-        return sendJson(res, 200, r)
+        if (r && r.error) return reply(500, { ok: false, error: r.error })
+        return reply(200, r)
       }
       if (req.method === 'POST' && route === '/api/correct') {
         const b = await readBody()
         const r = await callEngine({ op: 'correct', id: String(b.id ?? ''), text: String(b.text ?? '') }, 60000)
-        if (r && r.error) return sendJson(res, 500, { ok: false, error: r.error })
-        return sendJson(res, 200, { ok: true })
+        if (r && r.error) return reply(500, { ok: false, error: r.error })
+        return reply(200, { ok: true })
       }
       if (req.method === 'POST' && route === '/api/delete') {
         const b = await readBody()
+        apiLog('DELETE id=' + String(b.id ?? '') + ' origin=' + String(req.headers.origin ?? '-') + ' host=' + String(req.headers.host ?? '-'))
         const r = await callEngine({ op: 'delete', id: String(b.id ?? '') }, 60000)
-        if (r && r.error) return sendJson(res, 500, { ok: false, error: r.error })
-        return sendJson(res, 200, { ok: true })
+        apiLog('DELETE result=' + JSON.stringify(r && (r.error || r.deleted || r)))
+        if (r && r.error) return reply(500, { ok: false, error: r.error })
+        return reply(200, { ok: true })
       }
       if (req.method === 'POST' && route === '/api/pin') {
         const b = await readBody()
         const r = await callEngine({ op: 'pin', id: String(b.id ?? ''), importance: Number(b.importance ?? 0.9) }, 60000)
-        if (r && r.error) return sendJson(res, 500, { ok: false, error: r.error })
-        return sendJson(res, 200, { ok: true, importance: r.importance })
+        if (r && r.error) return reply(500, { ok: false, error: r.error })
+        return reply(200, { ok: true, importance: r.importance })
       }
-      sendJson(res, 404, { ok: false, error: 'not found' })
+      reply(404, { ok: false, error: 'not found' })
     } catch (e) {
-      sendJson(res, 500, { ok: false, error: String(e) })
+      reply(500, { ok: false, error: String(e) })
     }
   }
   let apiDispose = null
