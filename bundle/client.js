@@ -104,14 +104,45 @@ window.__ModuleLoader__.load({
 
     const API_BASES = ['/shiguan', '/shiguan-mem', '/shiguan-api']
     let apiBase = null
+    // 宿主令牌：从 /api/host 领取（仅本机回环），之后所有 API 带 x-shiguan-token
+    let hostToken = ''
+    async function ensureHostToken(base) {
+      if (hostToken) return hostToken
+      try {
+        const r = await fetch(base + '/api/host')
+        if (r.ok) {
+          const j = await r.json()
+          if (j && j.token) { hostToken = j.token; return hostToken }
+        }
+      } catch { }
+      return ''
+    }
+    async function apiFetch(base, path, opts) {
+      const o = opts ? Object.assign({}, opts) : {}
+      const tk = await ensureHostToken(base)
+      o.headers = Object.assign({}, o.headers || {}, tk ? { 'x-shiguan-token': tk } : {})
+      let r = await fetch(base + path, o)
+      if (r.status === 401) {
+        hostToken = ''
+        const tk2 = await ensureHostToken(base)
+        if (tk2) {
+          o.headers = Object.assign({}, o.headers, { 'x-shiguan-token': tk2 })
+          r = await fetch(base + path, o)
+        }
+      }
+      return r
+    }
     async function apiGet(path) {
       const bases = apiBase ? [apiBase, ...API_BASES] : API_BASES
       let lastErr = null
       for (const b of bases) {
         try {
-          const r = await fetch(b + path)
+          const r = await apiFetch(b, path)
           if (r.ok) { apiBase = b; return await r.json() }
-          if (r.status === 500) { apiBase = b; const j = await r.json(); throw new Error(j.error || 'engine error') }
+          let detail = ''
+          try { const j = await r.json(); detail = (j && j.error) || '' } catch { }
+          if (r.status === 500) { apiBase = b; throw new Error(detail || 'engine error') }
+          lastErr = new Error('HTTP ' + r.status + (detail ? '：' + detail : ''))
         } catch (e) { lastErr = e }
       }
       throw new Error('记忆轨迹 API 不可达（已尝试 ' + API_BASES.join(' / ') + '）' + (lastErr ? ': ' + lastErr.message : ''))
@@ -121,33 +152,19 @@ window.__ModuleLoader__.load({
       let lastErr = null
       for (const b of bases) {
         try {
-          const r = await fetch(b + path, {
+          const r = await apiFetch(b, path, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify(body),
           })
           if (r.ok) { apiBase = b; return await r.json() }
-          if (r.status === 500) { apiBase = b; const j = await r.json(); throw new Error(j.error || 'engine error') }
+          let detail = ''
+          try { const j = await r.json(); detail = (j && j.error) || '' } catch { }
+          if (r.status === 500) { apiBase = b; throw new Error(detail || 'engine error') }
+          lastErr = new Error('HTTP ' + r.status + (detail ? '：' + detail : ''))
         } catch (e) { lastErr = e }
       }
       throw new Error('操作失败' + (lastErr ? ': ' + lastErr.message : ''))
-    }
-
-    
-
-    // 桌面壳（Electron/WebView）可能禁用 window.confirm 并静默返回 false，
-    // 导致“点了删除没反应”。这里改用「二次点击确认」（8 秒有效）。
-    function useTwoClick(ms) {
-      const [pending, setPending] = React.useState(null)
-      const timer = React.useRef(null)
-      const ask = (key) => {
-        if (pending === key) { setPending(null); if (timer.current) clearTimeout(timer.current); return true }
-        setPending(key)
-        if (timer.current) clearTimeout(timer.current)
-        timer.current = setTimeout(() => setPending(null), ms || 8000)
-        return false
-      }
-      return [pending, ask]
     }
 
     function TrajectoryView() {
@@ -539,6 +556,161 @@ window.__ModuleLoader__.load({
       }
     }
 
+    // ---- 对话区「记忆读取」指示器（composer dock，与 token 用量同一排） ----
+    // 悬停 300ms 显示本轮摘要；左键展开上弹面板（类别 / 相关 id / mem_read 读取 / 注入原文）
+    function MemoryReadPill(props) {
+      const wantTurn = props && typeof props.turn === 'number' ? props.turn : null
+      const [turn, setTurn] = React.useState(null)
+      const [open, setOpen] = React.useState(false)
+      const [hoverShow, setHoverShow] = React.useState(false)
+      const [place, setPlace] = React.useState('up')
+      const hoverTimer = React.useRef(null)
+      const [catalog, setCatalog] = React.useState(null)
+      const [expanded, setExpanded] = React.useState(null)
+      const anchorRef = React.useRef(null)
+      React.useEffect(() => {
+        let alive = true
+        const tick = () => {
+          apiGet('/api/turns' + (wantTurn !== null ? '?turn=' + wantTurn : '')).then((r) => {
+            if (!alive) return
+            const list = r && Array.isArray(r.turns) ? r.turns : []
+            let picked = null
+            if (wantTurn !== null) picked = list.find((x) => Number(x.turn) === wantTurn) || null
+            if (!picked) picked = list[0] || null
+            setTurn(picked)
+          }).catch(() => { })
+        }
+        tick()
+        const timer = setInterval(tick, 5000)
+        // 打开详情时拉取目录（大类 + 成员）
+        if (open) { apiGet('/api/catalog').then((r) => { if (alive) setCatalog(r) }).catch(() => { }) }
+        return () => { alive = false; clearInterval(timer) }
+      }, [])
+      React.useEffect(() => {
+        if (!open) return
+        let alive = true
+        apiGet('/api/catalog').then((r) => { if (alive) setCatalog(r) }).catch(() => { })
+        return () => { alive = false }
+      }, [open])
+      if (!turn) return null
+      const cats = turn.categories || []
+      const ids = turn.ids || []
+      const reads = turn.reads || []
+      const label = '🧠 ' + (ids.length ? ids.length + ' 相关' : (cats.length ? '目录 ' + cats.length + ' 类' : '0 条')) + ' · ≈' + turn.tokens + ' tok'
+      const timeStr = new Date((turn.at || 0) * 1000).toLocaleTimeString()
+      const modeText = turn.mode === 'full' ? '全文注入' : '索引注入'
+      const decidePlace = () => {
+        const el = anchorRef.current
+        if (!el) return
+        const r = el.getBoundingClientRect()
+        setPlace(r.bottom + 300 > window.innerHeight ? 'up' : 'down')
+      }
+      const onEnter = () => {
+        decidePlace()
+        if (hoverTimer.current) clearTimeout(hoverTimer.current)
+        hoverTimer.current = setTimeout(() => setHoverShow(true), 300)
+      }
+      const onLeave = () => {
+        if (hoverTimer.current) clearTimeout(hoverTimer.current)
+        setHoverShow(false)
+      }
+      const dark = !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches)
+      const solidBg = dark ? '#1e2128' : '#ffffff'
+      const solidFg = dark ? '#e6e8ec' : '#1f2328'
+      const row = (k, v) => h('div', { style: { display: 'flex', gap: 8, padding: '3px 0', fontSize: 12 } },
+        h('span', { style: { width: 88, flexShrink: 0, color: 'var(--dsw-alias-text-secondary)' } }, k),
+        h('span', { style: { flex: 1, wordBreak: 'break-all' } }, v))
+      const listRow = (k, items) => h('div', { style: { display: 'flex', gap: 8, padding: '3px 0', fontSize: 12 } },
+        h('span', { style: { width: 88, flexShrink: 0, color: 'var(--dsw-alias-text-secondary)' } }, k),
+        h('div', { style: { flex: 1, display: 'flex', flexDirection: 'column', gap: 2 } },
+          items.map((it, idx) => h('div', { key: idx, style: { display: 'flex', gap: 4 } },
+            h('span', { style: { opacity: .6 } }, '-'),
+            h('span', { style: { wordBreak: 'break-all' } }, it)))))
+      const tooltip = h('div', {
+        style: {
+          position: 'absolute', left: 0, zIndex: 120, width: 380, ...(place === 'up' ? { bottom: 'calc(100% + 6px)' } : { top: 'calc(100% + 6px)' }), maxWidth: '72vw',
+          background: solidBg, color: solidFg,
+          border: '1px solid var(--dsw-alias-divider)', borderRadius: 10, padding: 10,
+          boxShadow: '0 8px 28px rgba(0,0,0,.28)', fontSize: 12, lineHeight: 1.55, pointerEvents: 'none',
+        },
+      },
+      h('div', { style: { fontWeight: 600, marginBottom: 4 } }, '🧠 本轮从记忆读取（' + timeStr + ' · ' + modeText + ' · ≈' + turn.tokens + ' tokens）'),
+cats.length ? h('div', { style: { color: solidFg } },
+        h('div', { style: { fontWeight: 600 } }, '类别：'),
+        cats.map((c) => h('div', { key: 'c' + c.key, style: { paddingLeft: 8 } }, '- ' + c.title + '（' + c.n + ' 条）'))) : null,
+      ids.length ? h('div', { style: { color: solidFg, marginTop: 2 } },
+        h('div', { style: { fontWeight: 600 } }, '相关记忆：'),
+        (turn.related && turn.related.length ? turn.related : ids.map((id) => ({ id }))).map((r) => h('div', { key: 'i' + r.id, style: { paddingLeft: 8 } }, '- ' + r.id + (r.head ? '：' + r.head.slice(0, 80) : '')))) : null,
+      reads.length ? h('div', { style: { color: solidFg, marginTop: 2 } },
+        h('div', { style: { fontWeight: 600 } }, 'mem_read 读取：'),
+        reads.map((r) => h('div', { key: 'r' + r.id, style: { paddingLeft: 8 } }, '- ' + r.id + (r.domain ? '（' + r.domain + '）' : '')))) : null,
+      h('pre', {
+        style: {
+          margin: '6px 0 0', padding: 6, maxHeight: 110, overflow: 'hidden',
+          background: 'var(--dsw-alias-bg-secondary)', borderRadius: 6, fontSize: 11, whiteSpace: 'pre-wrap',
+        },
+      }, (turn.text || '').slice(0, 300) + ((turn.text || '').length > 300 ? '…' : '')),
+      h('div', { style: { marginTop: 4, fontSize: 11, color: 'var(--dsw-alias-text-tertiary)' } }, '左键展开完整详情'))
+
+      const catSource = (catalog && Array.isArray(catalog.categories) && catalog.categories.length) ? catalog.categories : cats.map((c) => ({ key: c.key, title: c.title, n: c.n, domain: c.domain, members: [] }))
+      const catNodes = catSource.slice(0, 12).map((c) => {
+        const isOpen = expanded === c.key
+        const members = (c.members || []).map((m) => h('div', { key: m.id, style: { display: 'flex', gap: 6, padding: '1px 0' } },
+          h('span', { style: { color: 'var(--dsw-alias-text-tertiary)', flexShrink: 0 } }, m.id),
+          h('span', { style: { flex: 1, wordBreak: 'break-all' } }, m.text)))
+        const memberWrap = members.length ? members : [h('div', { key: 'none', style: { opacity: .6 } }, '（该大类暂无成员明细）')]
+        return h('div', { key: c.key },
+          h('div', { onClick: () => setExpanded(isOpen ? null : c.key), style: { cursor: 'pointer', display: 'flex', gap: 4, padding: '1px 0' } },
+            h('span', { style: { width: 12, flexShrink: 0, opacity: .7 } }, isOpen ? '▾' : '▸'),
+            h('span', { style: { flex: 1 } }, c.title + '（' + c.n + ' 条' + (c.domain ? '，' + c.domain : '') + '）')),
+          isOpen ? h('div', { style: { paddingLeft: 14, marginLeft: 6, borderLeft: '2px solid var(--dsw-alias-divider)', marginTop: 2, marginBottom: 4 } }, memberWrap) : null)
+      })
+      const panel = h('div', {
+        style: {
+          position: 'absolute', left: 0, zIndex: 130, ...(place === 'up' ? { bottom: 'calc(100% + 6px)' } : { top: 'calc(100% + 6px)' }),
+          width: 560, maxWidth: 'calc(100vw - 120px)', maxHeight: '40vh', overflow: 'auto',
+          background: solidBg, color: solidFg,
+          border: '1px solid var(--dsw-alias-divider)', borderRadius: 12, padding: 14,
+          boxShadow: '0 12px 36px rgba(0,0,0,.3)', fontSize: 13,
+        },
+      },
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 } },
+        h('b', null, '🧠 本轮记忆读取详情'),
+        h('span', { style: { flex: 1 } }),
+        h('button', { onClick: () => setOpen(false), style: { padding: '2px 10px', fontSize: 12 } }, '关闭')),
+      row('时间', timeStr + ' · ' + modeText),
+      row('注入规模', (turn.chars || 0) + ' 字符 · ≈' + turn.tokens + ' tokens'),
+      h('div', { style: { display: 'flex', gap: 8, padding: '3px 0', fontSize: 12 } }, h('span', { style: { width: 88, flexShrink: 0, color: 'var(--dsw-alias-text-secondary)' } }, '注入类别'), h('div', { style: { flex: 1 } }, catNodes)),
+      listRow('相关记忆', (turn.related && turn.related.length ? turn.related : ids.map((id) => ({ id }))).map((r) => r.id + (r.head ? '　' + r.head : ''))),
+      listRow('mem_read 读取', reads.length ? reads.map((r) => r.id + (r.domain ? '（' + r.domain + '）' : '')) : ['（本轮未调用 mem_read）']),
+      h('div', { style: { fontWeight: 600, margin: '10px 0 6px', paddingTop: 8, borderTop: '1px solid var(--dsw-alias-divider)' } }, '实际注入给模型的原文'),
+      h('pre', {
+        style: {
+          margin: 0, padding: 10, whiteSpace: 'pre-wrap', wordBreak: 'break-word',
+          background: 'var(--dsw-alias-bg-secondary)', borderRadius: 8, fontSize: 12, lineHeight: 1.65,
+        },
+      }, turn.text || '（本轮未注入记忆）'))
+
+      return h('span', {
+        ref: anchorRef,
+        style: { position: 'relative', display: 'inline-flex', alignItems: 'center', marginRight: 8 },
+        onMouseEnter: onEnter, onMouseLeave: onLeave,
+      },
+      h('button', {
+        type: 'button',
+        onClick: () => { decidePlace(); setOpen(!open) },
+        'aria-expanded': open,
+        title: '本轮从记忆读取了什么（悬停预览，左键展开）',
+        style: {
+          display: 'inline-flex', alignItems: 'center', gap: 4, padding: '2px 8px', fontSize: 11, lineHeight: '18px',
+          borderRadius: 999, border: '1px solid var(--dsw-alias-divider)', background: 'transparent',
+          color: 'var(--dsw-alias-text-secondary)', cursor: 'pointer', whiteSpace: 'nowrap',
+        },
+      }, label),
+      hoverShow && !open ? tooltip : null,
+      open ? panel : null)
+    }
+
     return {
       inject: ['slots'],
       apply(ctx) {
@@ -548,6 +720,14 @@ window.__ModuleLoader__.load({
           order: 35,
           label: () => '记忆轨迹',
         }, (props) => h(TrajectoryView, props)))
+        // 对话区 composer dock：与 token 用量同一个插槽 → 「本轮记忆读取」指示器
+        try {
+          ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register({
+            name: 'conversation.chat.turnTail',
+            id: 'shiguan-memory-read',
+            order: 60,
+          }, (props) => h(MemoryReadPill, props)))
+        } catch (e) { /* 插槽不可用则静默降级 */ }
       },
     }
   },
