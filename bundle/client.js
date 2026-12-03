@@ -133,6 +133,23 @@ window.__ModuleLoader__.load({
       throw new Error('操作失败' + (lastErr ? ': ' + lastErr.message : ''))
     }
 
+    
+
+    // 桌面壳（Electron/WebView）可能禁用 window.confirm 并静默返回 false，
+    // 导致“点了删除没反应”。这里改用「二次点击确认」（8 秒有效）。
+    function useTwoClick(ms) {
+      const [pending, setPending] = React.useState(null)
+      const timer = React.useRef(null)
+      const ask = (key) => {
+        if (pending === key) { setPending(null); if (timer.current) clearTimeout(timer.current); return true }
+        setPending(key)
+        if (timer.current) clearTimeout(timer.current)
+        timer.current = setTimeout(() => setPending(null), ms || 8000)
+        return false
+      }
+      return [pending, ask]
+    }
+
     function TrajectoryView() {
       const [data, setData] = React.useState(null)
       const [error, setError] = React.useState('')
@@ -144,6 +161,7 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = React.useState(false)
       const [notice, setNotice] = React.useState('')
       const [versions, setVersions] = React.useState([])
+      const [pendingAsk, ask] = useTwoClick(8000)
 
       const load = React.useCallback(() => {
         Promise.all([
@@ -266,7 +284,7 @@ window.__ModuleLoader__.load({
               h('span', { style: { flex: 1, fontSize: 12, color: 'var(--dsw-alias-text-secondary)', wordBreak: 'break-all' } }, (v.preview || '').slice(0, 60)),
               h('button', {
                 onClick: async () => {
-                  if (!window.confirm('用这个版本恢复这条记忆？')) return
+                  if (!ask('restore:' + v.ts)) { setNotice('再点一次「恢复」确认'); return }
                   setBusy(true); setNotice('')
                   try { await apiPost('/api/restore', { id: focus, ts: v.ts }); setNotice('已恢复'); load() }
                   catch (e) { setNotice('恢复失败: ' + e.message) }
@@ -293,7 +311,7 @@ window.__ModuleLoader__.load({
           setBusy(false)
         }
         const doDelete = async () => {
-          if (!window.confirm('确定删除记忆 ' + focus + '？删除后不可恢复（轨迹留痕）')) return
+          if (!ask('delete')) { setNotice('再点一次按钮确认删除（可从「最近版本」恢复）'); return }
           setBusy(true); setNotice('')
           try { await apiPost('/api/delete', { id: focus }); setFocus(null); load() }
           catch (e) { setNotice('删除失败: ' + e.message); setBusy(false) }
@@ -328,7 +346,7 @@ window.__ModuleLoader__.load({
             h('button', { onClick: doCorrect, disabled: busy || editText == null, style: { padding: '4px 12px' } }, '💾 保存修正'),
             h('button', { onClick: () => doPin(0.95), disabled: busy, style: { padding: '4px 10px' } }, '⭐ 提高重要性'),
             h('button', { onClick: () => doPin(0.25), disabled: busy, style: { padding: '4px 10px' } }, '降低重要性'),
-            h('button', { onClick: doDelete, disabled: busy, style: { padding: '4px 10px', color: '#c0392b' } }, '🗑 删除记忆')),
+            h('button', { onClick: doDelete, disabled: busy, style: { padding: '4px 10px', color: '#c0392b', fontWeight: pendingAsk === 'delete' ? 700 : 400 } }, pendingAsk === 'delete' ? '✓ 确认删除？（再点一次）' : '🗑 删除记忆')),
           notice ? h('div', { style: { fontSize: 12, marginBottom: 8, color: 'var(--dsw-alias-text-secondary)' } }, notice) : null,
           h('div', { style: { fontSize: 13, fontWeight: 600, marginBottom: 6 } }, '最近变更（可恢复）'),
           versions.length === 0
@@ -342,7 +360,7 @@ window.__ModuleLoader__.load({
               h('span', { style: { flex: 1, fontSize: 12, color: 'var(--dsw-alias-text-secondary)', wordBreak: 'break-all' } }, (v.preview || '').slice(0, 60)),
               h('button', {
                 onClick: async () => {
-                  if (!window.confirm('恢复到这个版本？当前内容会先留存为新版本。')) return
+                  if (!ask('restore:' + v.ts)) { setNotice('再点一次「恢复」确认'); return }
                   setBusy(true); setNotice('')
                   try { await apiPost('/api/restore', { id: focus, ts: v.ts }); setNotice('已恢复到该版本'); load() }
                   catch (e) { setNotice('恢复失败: ' + e.message) }
