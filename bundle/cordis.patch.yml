@@ -1,3 +1,11 @@
 - insert:
     - id: shiguan-memory
       name: 'dsh-shiguan-memory'
+      config:
+        enginePath: 'D:\deepseek\shiguan\build\shiguan.exe'
+        root: 'D:\deep_seek_Memory'
+        db: 'D:\deep_seek_Memory\meta\index.db'
+        injectSnapshot: true
+        injectTools: true
+        snapshotK: 6
+        snapshotBudget: 1200
