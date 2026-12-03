@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <unordered_map>
 #include <map>
+#include <set>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -123,6 +124,89 @@ struct ServeState {
     void mark_dirty() { dirty = true; }
 };
 
+// 版本时间戳校验：只允许数字与下划线，防路径穿越（../../../x）
+static bool valid_version_ts(const std::string& s) {
+    if (s.empty() || s.size() > 40) return false;
+    for (char c : s) {
+        if (!((c >= '0' && c <= '9') || c == '_')) return false;
+    }
+    return true;
+}
+
+// 导入路径白名单：Windows 绝对路径 + 限定扩展名 + 允许的根目录（用户目录/TEMP/记忆库）+ 大小上限
+static bool safe_import_path(const std::string& root, const std::string& p,
+                             std::vector<std::string> allowed_ext) {
+    if (p.empty() || p.size() > 1024) return false;
+    if (p.size() < 3 || p[1] != ':') return false;
+    std::string lower = p;
+    for (auto& c : lower) c = (char)std::tolower((unsigned char)c);
+    bool extOk = false;
+    for (auto& e : allowed_ext) {
+        if (lower.size() > e.size() && lower.compare(lower.size() - e.size(), e.size(), e) == 0) {
+            extOk = true;
+            break;
+        }
+    }
+    if (!extOk) return false;
+    std::error_code ec;
+    auto fp = std::filesystem::u8path(p);
+    if (!std::filesystem::exists(fp, ec) || std::filesystem::is_directory(fp, ec)) return false;
+    auto sz = std::filesystem::file_size(fp, ec);
+    if (ec || sz > 64ull * 1024 * 1024) return false;
+    std::vector<std::string> roots;
+    const char* envs[] = {"USERPROFILE", "TEMP", "TMP"};
+    for (auto e : envs) {
+        const char* v = std::getenv(e);
+        if (v) roots.push_back(v);
+    }
+    roots.push_back(root);
+    for (auto& r : roots) {
+        std::string rl = r;
+        for (auto& c : rl) c = (char)std::tolower((unsigned char)c);
+        if (rl.empty()) continue;
+        if (lower.size() >= rl.size() && lower.compare(0, rl.size(), rl) == 0) return true;
+    }
+    return false;
+}
+
+// 写时相关度评估：与库内其余记忆逐条比 cos，保留 top-k 边（>=0.45）
+static void link_edges(ServeState& S, const std::string& db_path, const std::string& id) {
+    int self = -1;
+    for (size_t i = 0; i < S.idx.size(); i++)
+        if (S.idx[i].meta.id == id) { self = (int)i; break; }
+    if (self < 0 || S.idx[self].vec.empty()) return;
+    std::vector<std::pair<double, int>> sims;
+    for (size_t i = 0; i < S.idx.size(); i++) {
+        if ((int)i == self || S.idx[i].vec.empty()) continue;
+        double c = cosine(S.idx[self].vec, S.idx[i].vec);
+        if (c >= 0.45) sims.push_back({c, (int)i});
+    }
+    std::sort(sims.begin(), sims.end(), [](auto& x, auto& y) { return x.first > y.first; });
+    edge_clear_for(db_path, id);
+    S.edges.erase(std::remove_if(S.edges.begin(), S.edges.end(),
+                                 [&](const Edge& e) { return e.a == id || e.b == id; }),
+                  S.edges.end());
+    int64_t now = (int64_t)std::time(nullptr);
+    for (size_t n = 0; n < sims.size() && n < 6; n++) {
+        const std::string& oid = S.idx[sims[n].second].meta.id;
+        edge_put(db_path, id, oid, (float)sims[n].first, now);
+        S.edges.push_back({id < oid ? id : oid, id < oid ? oid : id, (float)sims[n].first, 0});
+    }
+}
+
+// 取某条记忆在图中最相关的邻居（边权降序）
+static std::vector<std::pair<std::string, float>> neighbors_of(const ServeState& S,
+                                                               const std::string& id, int topk) {
+    std::vector<std::pair<std::string, float>> out;
+    for (auto& e : S.edges) {
+        if (e.a == id) out.push_back({e.b, e.w});
+        else if (e.b == id) out.push_back({e.a, e.w});
+    }
+    std::sort(out.begin(), out.end(), [](auto& x, auto& y) { return x.second > y.second; });
+    if ((int)out.size() > topk) out.resize(topk);
+    return out;
+}
+
 static std::string exe_dir() {
     char buf[MAX_PATH];
     GetModuleFileNameA(nullptr, buf, MAX_PATH);
@@ -146,6 +230,7 @@ static std::string safe_snippet(const std::string& s, size_t maxb) {
         t += s.substr(i, adv);
         i += adv;
     }
+    if (i < s.size()) t += "…"; // 截断标记
     return t;
 }
 
@@ -235,7 +320,7 @@ int serve(const std::string& root, const std::string& db_path,
                 // 域过滤
                 std::vector<int> sub;
                 for (size_t i = 0; i < S.idx.size(); i++)
-                    if (domain.empty() || S.idx[i].meta.domain == domain) sub.push_back((int)i);
+                    if ((domain.empty() || S.idx[i].meta.domain == domain) && S.idx[i].meta.state == "ltm") sub.push_back((int)i);
                 int64_t now_ts = (int64_t)std::time(nullptr);
                 std::vector<std::pair<int, double>> scored;
                 for (int i : sub) {
@@ -247,7 +332,7 @@ int serve(const std::string& root, const std::string& db_path,
                     scored.push_back({i, s});
                 }
                 // 候选只需前 2k：partial_sort O(n log k) 代替全排序 O(n log n)
-                size_t cand_n = (size_t)std::min(2 * k, (int)scored.size());
+                size_t cand_n = (size_t)std::min(std::max(64, 4 * k), (int)scored.size());
                 if (cand_n < scored.size()) {
                     std::partial_sort(scored.begin(), scored.begin() + cand_n, scored.end(),
                                       [](auto& x, auto& y) { return x.second > y.second; });
@@ -265,12 +350,85 @@ int serve(const std::string& root, const std::string& db_path,
                     for (auto& [d, s] : S.bm.query(q))
                         if (domain.empty() || S.idx[d].meta.domain == domain) rank_bm.push_back(d);
                     fused_top = rrf_fuse(rank_cos, rank_bm,
-                                         (size_t)std::min(2 * k, (int)scored.size()));
+                                         (size_t)std::min(std::max(64, 4 * k), (int)scored.size()));
                 }
-                // MMR 多样性重排：融合候选 → k 条互不近似重复
-                std::vector<std::vector<float>> vecs;
-                for (auto& r : S.idx) vecs.push_back(r.vec);
-                std::vector<int> final_top = mmr_rerank(qv, vecs, fused_top, k, 0.85);
+                // ---- 相关性注入链：类别优先 → 类别内种子 → 沿种子相关链扩展 ----
+                std::string prevSeed = sval(req, "seed", "");
+                std::string prevText = sval(req, "prev_text", "");
+                // 追问延续只在「话题连续」时生效：与上一问语义相似度不足则丢弃种子（防止种子粘滞、每轮都抽同一条）
+                bool continuity = !prevSeed.empty();
+                if (continuity && !prevText.empty()) {
+                    std::vector<float> pv = S.emb.embed(S.tok.encode(prevText));
+                    if (cosine(qv, pv) < 0.35) continuity = false;
+                }
+                // 追问延续：把上一轮种子及其相关邻居补进候选
+                if (continuity && !prevSeed.empty()) {
+                    auto addCand = [&](int d) {
+                        if (d < 0) return;
+                        if (std::find(fused_top.begin(), fused_top.end(), d) == fused_top.end())
+                            fused_top.push_back(d);
+                    };
+                    for (size_t ii = 0; ii < S.idx.size(); ii++)
+                        if (S.idx[ii].meta.id == prevSeed) { addCand((int)ii); break; }
+                    for (auto& nb : neighbors_of(S, prevSeed, 4))
+                        for (size_t ii = 0; ii < S.idx.size(); ii++)
+                            if (S.idx[ii].meta.id == nb.first) { addCand((int)ii); break; }
+                }
+                int expandN = ival(req, "expand", 3);
+                if (expandN < 0) expandN = 0;
+                if (expandN > 10) expandN = 10;
+                bool categoryFirst = bval(req, "categoryFirst", true);
+                std::vector<float> prevVec;
+                if (!prevSeed.empty())
+                    for (auto& r : S.idx)
+                        if (r.meta.id == prevSeed) { prevVec = r.vec; break; }
+                // 大类 = 父簇（cluster 形如 c-p_xxx/c-s_yyy，取 '/' 前部分）；无簇则退回 domain
+                bool catLeaf = (sval(req, "categoryLevel", "parent") == "leaf");
+                auto catKey = [&](int d) -> std::string {
+                    const std::string& c = S.idx[d].meta.cluster;
+                    size_t p = c.find('/');
+                    if (!catLeaf && p != std::string::npos) return c.substr(0, p);
+                    return c.empty() ? S.idx[d].meta.domain : c;
+                };
+                if (categoryFirst && !fused_top.empty()) {
+                    // 1) 每个大类取与查询最相似的一员 → 选最相关的大类，其成员前置
+                    std::map<std::string, double> catSim;
+                    for (int d : fused_top) {
+                        double c = cosine(qv, S.idx[d].vec);
+                        const std::string cat = catKey(d);
+                        auto it = catSim.find(cat);
+                        if (it == catSim.end() || c > it->second) catSim[cat] = c;
+                    }
+                    std::string bestCat;
+                    double best = -1e9;
+                    for (auto& kv : catSim)
+                        if (!kv.first.empty() && kv.second > best) { best = kv.second; bestCat = kv.first; }
+                    if (!bestCat.empty()) {
+                        std::vector<int> re;
+                        for (int d : fused_top)
+                            if (catKey(d) == bestCat) re.push_back(d);
+                        for (int d : fused_top)
+                            if (catKey(d) != bestCat) re.push_back(d);
+                        fused_top = re;
+                    }
+                }
+                // 2) 种子 = 类别内最相关者；追问时叠加「与上一轮种子」的亲和度
+                int seedIdx = fused_top.empty() ? -1 : fused_top[0];
+                if (seedIdx >= 0 && continuity && !prevVec.empty()) {
+                    double bestS = -1e9;
+                    for (int d : fused_top) {
+                        double s = cosine(qv, S.idx[d].vec) + 0.08 * cosine(prevVec, S.idx[d].vec);
+                        if (s > bestS) { bestS = s; seedIdx = d; }
+                    }
+                }
+                // 结果顺序：种子第一 → 同类成员（已按查询相关度排序）→ 其他；不再 MMR 打散（保持相关链语义）
+                std::vector<int> final_top;
+                if (seedIdx >= 0) final_top.push_back(seedIdx);
+                for (int d : fused_top) {
+                    if ((int)final_top.size() >= k) break;
+                    if (d == seedIdx) continue;
+                    final_top.push_back(d);
+                }
                 std::unordered_map<int, double> ga;
                 for (auto& s : scored) ga[s.first] = s.second;
                 json matches = json::array();
@@ -280,6 +438,7 @@ int serve(const std::string& root, const std::string& db_path,
                     json m;
                     m["id"] = r.meta.id;
                     m["domain"] = r.meta.domain;
+                    m["cluster"] = r.meta.cluster;
                     m["type"] = r.meta.type;
                     m["importance"] = r.meta.importance;
                     m["score"] = ga.count(d) ? ga[d] : 0.0;
@@ -289,11 +448,71 @@ int serve(const std::string& root, const std::string& db_path,
                         std::string t = S.texts[d];
                         size_t p0 = t.find_first_not_of(" \t\r\n");
                         if (p0 != std::string::npos) t = t.substr(p0);
-                        m["text"] = safe_snippet(t, 240);
+                        m["text"] = safe_snippet(t, 600);
                     }
                     matches.push_back(m);
                 }
                 resp["matches"] = matches;
+                // 种子与相关链（供注入/面板展示）：与第一个命中记忆最相关的其他记忆
+                resp["seed"] = seedIdx >= 0 ? S.idx[seedIdx].meta.id : "";
+                json related = json::array();
+                if (seedIdx >= 0 && expandN > 0) {
+                    for (auto& nb : neighbors_of(S, S.idx[seedIdx].meta.id, expandN)) {
+                        json rj;
+                        rj["id"] = nb.first;
+                        rj["w"] = nb.second;
+                        for (auto& r : S.idx)
+                            if (r.meta.id == nb.first) {
+                                rj["domain"] = r.meta.domain;
+                                rj["type"] = r.meta.type;
+                                break;
+                            }
+                        related.push_back(rj);
+                    }
+                }
+                resp["related"] = related;
+                // withIndex：一次调用同时返回目录骨架（省掉单独的 index 往返）
+                if (bval(req, "withIndex", false)) {
+                    json jd = json::object(), jt = json::object();
+                    std::map<std::string, int> domains, types;
+                    for (auto& r : S.idx) { domains[r.meta.domain]++; types[r.meta.type]++; }
+                    for (auto& kv : domains) jd[kv.first] = kv.second;
+                    for (auto& kv : types) jt[kv.first] = kv.second;
+                    std::map<std::string, std::vector<size_t>> cl;
+                    for (size_t i = 0; i < S.idx.size(); i++) {
+                        std::string c = S.idx[i].meta.cluster;
+                        if (c.empty()) c = "未分类";
+                        cl[c].push_back(i);
+                    }
+                    std::vector<json> cats;
+                    for (auto& kv : cl) {
+                        if (kv.second.size() < 2) continue;
+                        size_t rep = kv.second[0];
+                        float best = -1;
+                        for (auto i : kv.second)
+                            if (S.idx[i].meta.importance > best) { best = S.idx[i].meta.importance; rep = i; }
+                        json c;
+                        c["key"] = kv.first;
+                        c["n"] = (int)kv.second.size();
+                        std::string repText = rep < S.texts.size() ? S.texts[rep] : "";
+                        size_t p0 = repText.find_first_not_of(" \t\r\n");
+                        if (p0 != std::string::npos) repText = repText.substr(p0);
+                        c["title"] = safe_snippet(repText, 40);
+                        c["domain"] = S.idx[rep].meta.domain;
+                        cats.push_back(c);
+                    }
+                    std::sort(cats.begin(), cats.end(), [](const json& a, const json& b) {
+                        return a["n"].get<int>() > b["n"].get<int>();
+                    });
+                    json out = json::array();
+                    for (size_t i = 0; i < cats.size() && i < 20; i++) out.push_back(cats[i]);
+                    json ix;
+                    ix["total"] = (int)S.idx.size();
+                    ix["domains"] = jd;
+                    ix["types"] = jt;
+                    ix["categories"] = out;
+                    resp["index"] = ix;
+                }
                 // 连读：PPR（HippoRAG 式个性化 PageRank）替代一跳传播
                 if (n_out > 0) {
                     std::vector<std::string> ids;
@@ -324,12 +543,18 @@ int serve(const std::string& root, const std::string& db_path,
                 else {
                     if (wimp < 0) wimp = 0;                                   // 钳制重要性到 [0,1]
                     if (wimp > 1) wimp = 1;
+                    std::set<std::string> before;
+                    for (auto& rr : S.idx) before.insert(rr.meta.id);
                     int r = upsert_ltm(root, db_path,
                                        sval(req, "id", ""), sval(req, "domain", "global"),
                                        sval(req, "type", "fact"), wimp,
                                        llval(req, "ttl", 0LL), wtext,
                                        S.tok, S.emb);
                     S.mark_dirty();
+                    if (S.ensure_loaded()) {
+                        for (auto& row : S.idx)
+                            if (!before.count(row.meta.id)) link_edges(S, db_path, row.meta.id);
+                    }
                     resp["result"] = r; // 1=新建 2=合并 3=同id跳过
                     resp["ok"] = true;
                 }
@@ -350,9 +575,12 @@ int serve(const std::string& root, const std::string& db_path,
         } else if (op == "consolidate") {
             if (!S.ensure_loaded()) { resp["error"] = "load failed"; }
             else {
+                std::set<std::string> beforeC;
+                for (auto& rr : S.idx) beforeC.insert(rr.meta.id);
                 int n = consolidate_stm(root, db_path, sval(req, "domain", "global"),
                                         sval(req, "session", "default"), S.tok, S.emb);
                 S.mark_dirty();
+                if (S.ensure_loaded()) { for (auto& row : S.idx) if (!beforeC.count(row.meta.id)) link_edges(S, db_path, row.meta.id); }
                 resp["made"] = n;
             }
         } else if (op == "forget") {
@@ -404,7 +632,8 @@ int serve(const std::string& root, const std::string& db_path,
                 resp["ok"] = ok;
             }
         } else if (op == "importmd") {
-            if (!S.ensure_loaded()) { resp["error"] = "load failed"; }
+            if (!safe_import_path(root, sval(req, "file", ""), {".md", ".txt"})) resp["error"] = "unsafe file path";
+            else if (!S.ensure_loaded()) { resp["error"] = "load failed"; }
             else {
                 auto st = import_md(root, db_path, sval(req, "file", ""),
                                     sval(req, "domain", "global"),
@@ -430,6 +659,32 @@ int serve(const std::string& root, const std::string& db_path,
             resp["ok"] = ok;
             S.mark_dirty();
         } else if (op == "graphstats") {
+            // 关联图统计：节点/边/平均度（写时相关度评估的可观测性）
+            if (!S.ensure_loaded()) resp["error"] = "load failed";
+            else {
+                int n = (int)S.idx.size();
+                int e = (int)S.edges.size();
+                resp["nodes"] = n;
+                resp["edges"] = e;
+                resp["avg_degree"] = n > 0 ? (2.0 * e / n) : 0.0;
+                int iso = 0;
+                std::unordered_map<std::string, int> deg;
+                for (auto& ed : S.edges) { deg[ed.a]++; deg[ed.b]++; }
+                for (auto& r : S.idx) if (deg.find(r.meta.id) == deg.end()) iso++;
+                resp["isolated"] = iso;
+            }
+        } else if (op == "relink") {
+            // 运维：为全库重建「相关度边」（写时未建边的历史条目补齐）
+            if (!S.ensure_loaded()) resp["error"] = "load failed";
+            else {
+                int n = 0;
+                for (auto& r : S.idx) {
+                    if (r.vec.empty()) continue;
+                    link_edges(S, db_path, r.meta.id);
+                    n++;
+                }
+                resp["relinked"] = n;
+            }
             if (!S.ensure_loaded()) { resp["error"] = "load failed"; }
             else {
                 resp["nodes"] = (int)S.idx.size();
@@ -605,6 +860,7 @@ int serve(const std::string& root, const std::string& db_path,
             std::string id = sval(req, "id", "");
             std::string ts = sval(req, "ts", "");
             if (!valid_name(id) || ts.empty()) resp["error"] = "id/ts required";
+            else if (!valid_version_ts(ts)) resp["error"] = "invalid ts";
             else if (!S.ensure_loaded()) resp["error"] = "load failed";
             else {
                 std::string path = root + "/meta/versions/" + id + "/" + ts + ".md";
@@ -703,6 +959,7 @@ int serve(const std::string& root, const std::string& db_path,
                         index_put(db_path, nr);
                     }
                     S.mark_dirty();
+                    if (S.ensure_loaded()) link_edges(S, db_path, id);
                     resp["corrected"] = id;
                 }
             }
@@ -929,6 +1186,7 @@ int serve(const std::string& root, const std::string& db_path,
             std::string in = sval(req, "file", "");
             if (in.empty()) resp["error"] = "file required";
             else if (!S.ensure_loaded()) resp["error"] = "load failed";
+            else if (!safe_import_path(root, in, {".json", ".jsonl"})) resp["error"] = "unsafe file path";
             else {
                 std::ifstream inf(in, std::ios::binary);
                 if (!inf) resp["error"] = "open failed: " + in;
@@ -978,8 +1236,8 @@ int serve(const std::string& root, const std::string& db_path,
                     json m;
                     m["id"] = r.meta.id;
                     m["domain"] = r.meta.domain;
-                    m["type"] = r.meta.type;
                     m["cluster"] = r.meta.cluster;
+                    m["type"] = r.meta.type;
                     m["importance"] = r.meta.importance;
                     m["reads"] = r.meta.reads;
                     m["level"] = r.meta.level;
@@ -987,7 +1245,7 @@ int serve(const std::string& root, const std::string& db_path,
                     m["created"] = r.meta.created;
                     m["last_read"] = r.meta.last_read;
                     if (i < S.texts.size() && !S.texts[i].empty())
-                        m["text"] = safe_snippet(S.texts[i], 80);
+                        m["text"] = safe_snippet(S.texts[i], 2000);
                     arr.push_back(m);
                 }
                 resp["entries"] = arr;
