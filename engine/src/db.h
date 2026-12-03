@@ -37,6 +37,11 @@ bool load_index(const std::string& db_path, std::vector<IndexRow>& out);
 bool load_edges(const std::string& db_path, std::vector<Edge>& out);
 bool co_read(const std::string& db_path, const std::string& a,
              const std::string& b, int64_t now, float eta = 0.1f);
+// 写时建边（相关度评估落库）：a<b 规范化，权重初值 = cos；已存在取较大值
+bool edge_put(const std::string& db_path, const std::string& a,
+              const std::string& b, float w, int64_t now);
+// 清除与某条记忆相关的全部边（正文变更/删除后重建）
+bool edge_clear_for(const std::string& db_path, const std::string& id);
 int apply_decay(const std::string& db_path, int64_t now,
                 int64_t max_age_sec, float gamma = 0.9f);
 
