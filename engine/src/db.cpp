@@ -1,7 +1,17 @@
 #include "db.h"
+#include <filesystem>
 #include <cstring>
 #include <ctime>
 #include "sqlite3.h"
+
+static void ensure_db_dir(const std::string& db_path) {
+    try {
+        size_t pos = db_path.find_last_of("\\/");
+        if (pos != std::string::npos && pos > 0)
+            std::filesystem::create_directories(std::filesystem::u8path(db_path.substr(0, pos)));
+    } catch (...) { }
+}
+
 
 namespace shiguan {
 
@@ -46,6 +56,7 @@ static std::string esc(const std::string& s) {
 bool rebuild_index(const std::string& db_path,
                    const std::vector<StoredEntry>& entries,
                    const std::vector<std::vector<float>>& vecs) {
+    ensure_db_dir(db_path);
     Database db;
     if (!db.open(db_path)) return false;
     db.exec("DROP TABLE IF EXISTS entries;");
@@ -118,7 +129,10 @@ bool rebuild_index(const std::string& db_path,
 }
 
 // 单条增量索引：upsert entries+vectors（表缺失时自动建）
+// 确保索引库父目录存在（新库首次写入时 meta/ 可能尚未创建）
+
 bool index_put(const std::string& db_path, const IndexRow& r) {
+    ensure_db_dir(db_path);
     Database db;
     if (!db.open(db_path)) return false;
     db.exec("CREATE TABLE IF NOT EXISTS events ("
@@ -198,6 +212,30 @@ bool co_read(const std::string& db_path, const std::string& a,
         + esc(b) + "',0.5," + std::to_string(now) + ") ON CONFLICT(a,b) DO UPDATE SET "
         "w = w + " + std::to_string(eta) + "*(1.0-w), last_co = excluded.last_co;";
     db.exec(sql);
+    db.close();
+    return true;
+}
+
+bool edge_put(const std::string& db_path, const std::string& a,
+              const std::string& b, float w, int64_t now) {
+    if (a.empty() || b.empty() || a == b) return false;
+    std::string x = a < b ? a : b;
+    std::string y = a < b ? b : a;
+    Database db;
+    if (!db.open(db_path)) return false;
+    std::string sql = "INSERT INTO edges(a,b,w,last_co) VALUES ('" + esc(x) + "','"
+        + esc(y) + "'," + std::to_string(w) + "," + std::to_string(now) + ")"
+        " ON CONFLICT(a,b) DO UPDATE SET w = MAX(w, excluded.w);";
+    db.exec(sql);
+    db.close();
+    return true;
+}
+
+bool edge_clear_for(const std::string& db_path, const std::string& id) {
+    Database db;
+    if (!db.open(db_path)) return false;
+    std::string q = esc(id);
+    db.exec("DELETE FROM edges WHERE a='" + q + "' OR b='" + q + "';");
     db.close();
     return true;
 }
