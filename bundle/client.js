@@ -167,6 +167,21 @@ window.__ModuleLoader__.load({
       throw new Error('操作失败' + (lastErr ? ': ' + lastErr.message : ''))
     }
 
+    // 桌面壳（Electron/WebView）可能禁用 window.confirm 并静默返回 false，
+    // 导致“点了删除没反应”。这里改用「二次点击确认」（8 秒有效）。
+    function useTwoClick(ms) {
+      const [pending, setPending] = React.useState(null)
+      const timer = React.useRef(null)
+      const ask = (key) => {
+        if (pending === key) { setPending(null); if (timer.current) clearTimeout(timer.current); return true }
+        setPending(key)
+        if (timer.current) clearTimeout(timer.current)
+        timer.current = setTimeout(() => setPending(null), ms || 8000)
+        return false
+      }
+      return [pending, ask]
+    }
+
     function TrajectoryView() {
       const [data, setData] = React.useState(null)
       const [error, setError] = React.useState('')
@@ -596,7 +611,7 @@ window.__ModuleLoader__.load({
       const cats = turn.categories || []
       const ids = turn.ids || []
       const reads = turn.reads || []
-      const label = '🧠 ' + (ids.length ? ids.length + ' 相关' : (cats.length ? '目录 ' + cats.length + ' 类' : '0 条')) + ' · ≈' + turn.tokens + ' tok'
+      const label = '🧠 ' + (ids.length ? ids.length + ' 相关' : (cats.length ? '目录 ' + cats.length + ' 类' : '0 条')) + ' · ≈' + turn.tokens + ' tok' + (turn.hidden && turn.hidden.related > 0 ? ' · 隐藏' + turn.hidden.related : '')
       const timeStr = new Date((turn.at || 0) * 1000).toLocaleTimeString()
       const modeText = turn.mode === 'full' ? '全文注入' : '索引注入'
       const decidePlace = () => {
