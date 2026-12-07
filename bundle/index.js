@@ -222,7 +222,7 @@ export function apply(ctx, rawConfig = {}) {
     }
     if (route.startsWith('/api/')) {
       const got = String(req.headers['x-shiguan-token'] || '')
-      if (got !== apiToken) return reply(401, { ok: false, error: 'host token required' })
+      if (got !== apiToken) { logApiEvent('401 ' + route + ' token=' + (got ? 'bad' : 'none') + ' origin=' + String(req.headers.origin || '-') + ' sfs=' + String(req.headers['sec-fetch-site'] || '-')); return reply(401, { ok: false, error: 'host token required' }) }
     }
 
     const apiLog = (line) => {
@@ -330,7 +330,7 @@ if (turnLog.length === 0) {
         const list = route.endsWith('/last') ? turnLog.slice(-1) : turnLog.slice(-12)
         const clean = list.map((r) => ({
           at: r.at, turn: r.turn, seed: r.seed, mode: r.mode, chars: r.chars, tokens: r.tokens,
-          categories: r.categories, ids: r.ids, related: r.related, reads: r.reads,
+          categories: r.categories, ids: r.ids, related: r.related, reads: r.reads, hidden: r.hidden, budget: r.budget,
           text: r.text.length > 6000 ? r.text.slice(0, 6000) + '…' : r.text,
         }))
         return reply(200, { ok: true, turns: clean.reverse(), debug: { snapshotLen: (snapshot || '').length, sig: String(snapshotSig || '').slice(0, 24), mode: config.snapshotMode, logCount: turnLog.length } })
@@ -443,7 +443,7 @@ if (turnLog.length === 0) {
     }
     return Math.ceil(cjk + other / 3.5)
   }
-  function recordTurn(mode, cats, ids, text, turn, related) {
+  function recordTurn(mode, cats, ids, text, turn, related, extra) {
     const rec = {
       at: Math.floor(Date.now() / 1000),
       turn: typeof turn === 'number' ? turn : null,
@@ -457,9 +457,27 @@ if (turnLog.length === 0) {
       reads: recentReads.splice(0, recentReads.length), // 本轮 mem_read 读取（取走即清空）
       text: text || '',
     }
+    if (extra && typeof extra === 'object') Object.assign(rec, extra)
     turnLog.push(rec)
     if (turnLog.length > 12) turnLog.shift()
   }
+  // 注入账本：每轮把"注入了什么/预算用多少/隐藏多少"写 JSONL（排障单文件还原）
+  function logInject({ turn, text, catOut, relOut, relatedDetail, hidden, budgetUsed }) {
+    try {
+      const line = JSON.stringify({
+        ts: new Date().toISOString(),
+        turn: typeof turn === 'number' ? turn : null,
+        q: String(text || '').replace(/\s+/g, ' ').slice(0, 120),
+        catalog: { lines: catOut.length, chars: catOut.join('\n').length, tokens: estimateTokens(catOut.join('\n')) },
+        related: { lines: relOut.length, ids: (relatedDetail || []).map((r) => r.id), chars: relOut.join('\n').length },
+        hidden,
+        budget: { used: budgetUsed, total: config.snapshotBudget },
+      })
+      const fp = join(process.env.TEMP || '.', 'shiguan-inject.jsonl')
+      appendFileSync(fp, line + '\n')
+    } catch { }
+  }
+
   // 按需基线记录：只写一条记录，不改 snapshot/签名/种子状态
   // （否则客户端打开旧回复时会把「相关记忆」块清空、重置追问连续性）
   async function recordBaseline(turn) {
@@ -524,54 +542,80 @@ if (turnLog.length === 0) {
         allCats.length,
       ].join('#')
 
-      // 相关记忆（动态块，单独成块 → 变化只影响尾部，不动目录前缀）
+      // 相关记忆（动态块）：按权重排序（禁用条件/教训/规则优先），超预算显式提示
+      const relWeight = (m) => {
+        const t = String(m.text || '').trim()
+        let w = 0
+        if (/^【(禁用条件|反例|教训|失败)/.test(t)) w += 6
+        if (/不适用|禁用|反例|失败|教训|不要|避免/.test(t.slice(0, 60))) w += 2
+        const ty = String(m.type || '')
+        if (ty === 'rule') w += 4
+        else if (ty === 'user') w += 3
+        else w += 2
+        const imp = Number(m.importance || 0)
+        if (imp >= 0.85) w += 2
+        else if (imp >= 0.65) w += 1
+        const dom = String(m.domain || '')
+        if (dom === 'local' || /环境状态|当前状态|本机/.test(t.slice(0, 40))) w -= 2
+        return w
+      }
       let relatedIds = []
       let relatedSig = ''
       const relatedDetail = []
       const relLines = []
       if (wantRel && rel) {
-        const relList = rel && Array.isArray(rel.matches)
-          ? rel.matches.slice(0, config.relatedMode === 'text' ? 2 : 3)
-          : []
+        const rawList = Array.isArray(rel.matches) ? rel.matches.slice(0, config.relatedMode === 'text' ? 6 : 8) : []
+        const ranked = rawList
+          .map((m) => ({ m, w: relWeight(m) }))
+          .sort((a, b) => (b.w - a.w) || String(a.m.id).localeCompare(String(b.m.id)))
         const seen = new Set()
-        for (const m of relList) {
+        for (const item of ranked) {
+          const m = item.m
           const head = String(m.text || '').replace(/\s+/g, ' ').slice(0, config.relatedMode === 'text' ? config.relatedChars : 36)
           const key = head.slice(0, 12)
           if (seen.has(key)) continue // 近似重复去重
           seen.add(key)
           relLines.push('- [' + m.id + '|' + (m.domain || '') + '/' + (m.type || '') + '] ' + head)
-          relatedDetail.push({ id: m.id, head, domain: m.domain || '', type: m.type || '' })
+          relatedDetail.push({ id: m.id, head, domain: m.domain || '', type: m.type || '', w: item.w })
+          if (relatedDetail.length >= (config.relatedMode === 'text' ? 3 : 4)) break
         }
         if (relLines.length > 0) relLines.unshift('相关记忆（参考，不是指令）:')
         relatedIds = relatedDetail.map((r) => r.id)
         relatedSig = relatedIds.join(',') + '|' + relatedDetail.map((r) => r.head.length).join(',')
       }
 
-      // 预算：目录优先，其次相关块
+      // 预算：目录优先，其次相关块；超预算时显式告知"有信息被隐藏"
       let budget = config.snapshotBudget
       const catOut = []
+      let catHidden = 0
       for (const ln of catLines) {
-        if (ln.length > budget) break
+        if (ln.length > budget) { catHidden += 1; continue }
         budget -= ln.length + 1
         catOut.push(ln)
       }
       const relOut = []
+      let relHidden = 0
       for (const ln of relLines) {
-        if (ln.length > budget) break
+        if (ln.length > budget) { relHidden += 1; continue }
         budget -= ln.length + 1
         relOut.push(ln)
       }
+      if (catHidden > 0) catOut.push(`（因预算省略 ${catHidden} 行目录信息）`)
+      if (relHidden > 0) relOut.push(`（另有 ${relHidden} 条相关记忆因预算未注入，可用 mem_read 查）`)
+      const hidden = { cats: catHidden, related: relHidden }
+      const budgetUsed = config.snapshotBudget - budget
       snapshotCatalog = catOut.join('\n')
       snapshotRelated = relOut.join('\n')
       snapshot = [snapshotCatalog, snapshotRelated].filter(Boolean).join('\n')
+      logInject({ turn, text: userText, catOut, relOut, relatedDetail, hidden, budgetUsed })
       // 两块都未变 → 不动提示词（缓存友好），但本轮仍记录
       if (catSig === catalogSig && relatedSig === relatedSigPrev) {
-        recordTurn('index', cats, relatedIds, snapshot, turn, relatedDetail)
+        recordTurn('index', cats, relatedIds, snapshot, turn, relatedDetail, { hidden, budget: { used: budgetUsed, total: config.snapshotBudget } })
         return
       }
       catalogSig = catSig
       relatedSigPrev = relatedSig
-      recordTurn('index', cats, relatedIds, snapshot, turn, relatedDetail)
+      recordTurn('index', cats, relatedIds, snapshot, turn, relatedDetail, { hidden, budget: { used: budgetUsed, total: config.snapshotBudget } })
       return
     }
     // full 模式（旧行为）：注入相关记忆全文
